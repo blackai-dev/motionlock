@@ -29,9 +29,16 @@ from foot_contact_lock import apply_foot_contact_lock, gaussian_smooth_1d
 
 SMPL_RW_CHAIN = [0, 3, 6, 9, 14, 17, 19, 21]
 
-# Coordinate basis matrices into Blender Z-up (X right, Y forward, Z up)
+# Coordinate basis matrices into Blender Z-up (X right, Y forward, Z up, front camera at -Y)
 COORD_TO_BLENDER_Z = {
-    # World-grounded Y-up (GVHMR smpl_params_global, OpenGL, Three.js, RGB MoCap Y-up):
+    # GVHMR smpl_params_global (Y-up, camera looks along +Z so subject facing camera looks -Z):
+    # X -> -X, Y (up) -> +Z, Z -> +Y  (det=+1, subject faces -Y front Blender camera)
+    "gvhmr": np.array([
+        [-1.0, 0.0, 0.0],
+        [ 0.0, 0.0, 1.0],
+        [ 0.0, 1.0, 0.0],
+    ], dtype=np.float32),
+    # Generic OpenGL / Three.js Y-up (subject faces +Z toward viewer):
     # X -> X, Y (up) -> Z, Z (toward viewer) -> -Y
     "y_up": np.array([
         [1.0, 0.0,  0.0],
@@ -293,7 +300,7 @@ def convert_smpl_params_to_motionlock(
 
     stats = {"frames": int(verts_z.shape[0]), "foot_lock": False}
     if enable_foot_lock:
-        verts_z, joints_z, fl_stats = apply_foot_contact_lock(verts_z, joints_z, fps=fps)
+        verts_z, joints_z, fl_stats = apply_foot_contact_lock(verts_z, joints_z, fps=fps, rw_rot=rw_rot_z)
         stats.update({"foot_lock": True, **fl_stats})
 
     out = {
@@ -310,7 +317,7 @@ def main():
     ap.add_argument("--input", required=True, help="Path to GVHMR hmr4d_results.pt or SMPL .npz")
     ap.add_argument("--smpl-pkl", required=True, help="Path to SMPL_NEUTRAL.pkl")
     ap.add_argument("--output", required=True, help="Output MotionLock smpl_motion.npz")
-    ap.add_argument("--coord", default="y_up", choices=list(COORD_TO_BLENDER_Z), help="Input coordinate system (default: y_up for GVHMR)")
+    ap.add_argument("--coord", default="gvhmr", choices=list(COORD_TO_BLENDER_Z), help="Input coordinate system (default: gvhmr)")
     ap.add_argument("--fps", type=float, default=24.0, help="Frame rate (default: 24)")
     ap.add_argument("--no-foot-lock", action="store_true", help="Disable foot-sliding contact lock")
     args = ap.parse_args()

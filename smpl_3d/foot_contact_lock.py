@@ -38,10 +38,82 @@ def gaussian_smooth_1d(arr: np.ndarray, sigma: float = 1.2, radius: int = 4) -> 
     return out.reshape(arr.shape)
 
 
+def _rotation_align_to_z(normal: np.ndarray) -> np.ndarray:
+    """Compute minimal right-handed 3x3 rotation matrix aligning unit vector `normal` to [0, 0, 1]."""
+    n = np.asarray(normal, dtype=np.float64)
+    n /= np.linalg.norm(n) + 1e-12
+    target = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    v = np.cross(n, target)
+    c = float(np.dot(n, target))
+    s = float(np.linalg.norm(v))
+    if s < 1e-8:
+        return np.eye(3, dtype=np.float32)
+    vx = np.array([
+        [0.0, -v[2], v[1]],
+        [v[2], 0.0, -v[0]],
+        [-v[1], v[0], 0.0],
+    ], dtype=np.float64)
+    R = np.eye(3, dtype=np.float64) + vx + (vx @ vx) * ((1.0 - c) / (s * s))
+    return R.astype(np.float32)
+
+
+def level_ground_plane(
+    verts_z: np.ndarray,
+    joints_z: np.ndarray,
+    rw_rot: np.ndarray | None = None,
+    fps: float = 24.0,
+    max_tilt_deg: float = 15.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, float]:
+    """
+    Remove small global ground-plane tilt (e.g. from downward-pitched tripod cameras)
+    by fitting a robust IRLS plane z = a*x + b*y + c to low-vertical-speed stance feet.
+    Leaves stationary-XY sequences and true jumps untouched.
+    """
+    T = verts_z.shape[0]
+    if T < 12:
+        return verts_z, joints_z, rw_rot, 0.0
+
+    dt = 1.0 / max(1.0, float(fps))
+    l_pos = 0.5 * (joints_z[:, SMPL_L_ANKLE] + joints_z[:, SMPL_L_FOOT])
+    r_pos = 0.5 * (joints_z[:, SMPL_R_ANKLE] + joints_z[:, SMPL_R_FOOT])
+    use_left = joints_z[:, SMPL_L_FOOT, 2] <= joints_z[:, SMPL_R_FOOT, 2]
+    low_xy = np.where(use_left[:, None], l_pos[:, :2], r_pos[:, :2])
+    min_vz = np.percentile(verts_z[:, :, 2], 0.3, axis=1).astype(np.float32)
+
+    if max(float(np.ptp(low_xy[:, 0])), float(np.ptp(low_xy[:, 1]))) < 0.25:
+        return verts_z, joints_z, rw_rot, 0.0
+
+    vz = np.abs(np.diff(min_vz, prepend=min_vz[0])) / dt
+    inliers = vz < 0.35
+    if int(np.sum(inliers)) < 12:
+        return verts_z, joints_z, rw_rot, 0.0
+
+    A = np.column_stack([low_xy[inliers, 0], low_xy[inliers, 1], np.ones(int(np.sum(inliers)))])
+    y = min_vz[inliers]
+    coef, _, _, _ = np.linalg.lstsq(A, y, rcond=None)
+    for _ in range(3):
+        resid = y - (A @ coef)
+        mad = float(np.median(np.abs(resid))) + 1e-4
+        keep = np.abs(resid) < 2.5 * mad
+        if int(np.sum(keep)) >= 10:
+            coef, _, _, _ = np.linalg.lstsq(A[keep], y[keep], rcond=None)
+
+    tilt_deg = float(np.degrees(np.arctan(np.hypot(coef[0], coef[1]))))
+    if tilt_deg < 0.3 or tilt_deg > max_tilt_deg:
+        return verts_z, joints_z, rw_rot, 0.0
+
+    normal = np.array([-coef[0], -coef[1], 1.0], dtype=np.float64)
+    R = _rotation_align_to_z(normal)
+    verts_out = np.einsum("ij,tnj->tni", R, verts_z).astype(np.float32)
+    joints_out = np.einsum("ij,tnj->tni", R, joints_z).astype(np.float32)
+    rw_out = np.einsum("ij,tjk->tik", R, rw_rot).astype(np.float32) if rw_rot is not None else None
+    return verts_out, joints_out, rw_out, round(tilt_deg, 2)
+
+
 def _detect_foot_contacts(
     joints_z: np.ndarray,
     fps: float = 24.0,
-    vel_thresh_mps: float = 0.28,
+    vel_thresh_mps: float = 0.45,
     vz_thresh_mps: float = 0.35,
     height_thresh_m: float = 0.09,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -104,19 +176,28 @@ def apply_foot_contact_lock(
     verts_z: np.ndarray,
     joints_z: np.ndarray,
     fps: float = 24.0,
-    vel_thresh_mps: float = 0.28,
+    vel_thresh_mps: float = 0.45,
     height_thresh_m: float = 0.09,
     smooth_sigma: float = 1.6,
+    level_ground: bool = True,
+    rw_rot: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     """
     Lock planted feet in XY and ground Z=0 during stance segments while preserving true jumps.
     Operates cleanly on MotionLock Z-up (T, 6890, 3) verts & (T, 24, 3) joints.
+    If `rw_rot` is passed, it is updated in-place when ground-plane leveling rotates the scene.
     """
     verts = verts_z.astype(np.float32).copy()
     joints = joints_z.astype(np.float32).copy()
     T = verts.shape[0]
     if T <= 2:
         return verts, joints, {"frames": T, "slide_before_mps": 0.0, "slide_after_mps": 0.0}
+
+    tilt_deg = 0.0
+    if level_ground:
+        verts, joints, rw_leveled, tilt_deg = level_ground_plane(verts, joints, rw_rot=rw_rot, fps=fps)
+        if rw_rot is not None and rw_leveled is not None:
+            rw_rot[...] = rw_leveled
 
     slide_before = measure_foot_slide_mps(joints, fps=fps)
     l_c, r_c = _detect_foot_contacts(
@@ -182,6 +263,7 @@ def apply_foot_contact_lock(
     slide_after = measure_foot_slide_mps(joints, fps=fps)
     stats = {
         "frames": int(T),
+        "ground_tilt_deg": tilt_deg,
         "grounded_frames": int(np.sum(any_contact)),
         "airborne_frames": int(T - np.sum(any_contact)),
         "slide_before_mps": round(slide_before, 4),
@@ -199,9 +281,14 @@ def main():
     args = ap.parse_args()
 
     data = dict(np.load(args.input_npz))
-    verts_fixed, joints_fixed, stats = apply_foot_contact_lock(data["verts"], data["joints"], fps=args.fps)
+    rw_rot = data["rw_rot"].astype(np.float32).copy() if "rw_rot" in data else None
+    verts_fixed, joints_fixed, stats = apply_foot_contact_lock(
+        data["verts"], data["joints"], fps=args.fps, rw_rot=rw_rot
+    )
     data["verts"] = verts_fixed
     data["joints"] = joints_fixed
+    if rw_rot is not None:
+        data["rw_rot"] = rw_rot
     np.savez_compressed(args.output_npz, **data)
     print(f"[MotionLock FootLock] Saved {args.output_npz} | {stats}")
 

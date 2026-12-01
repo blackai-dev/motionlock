@@ -28,7 +28,7 @@ INPUT_VIDEO = os.environ.get("INPUT_VIDEO", "/content/input_clip.mp4")
 SMPLX_NPZ = os.environ.get("SMPLX_NEUTRAL", "/content/SMPLX_NEUTRAL.npz")
 SMPL_PKL = os.environ.get("SMPL_NEUTRAL", "/content/SMPL_NEUTRAL.pkl")
 OUT_NPZ = os.environ.get("OUT_NPZ", "/content/smpl_motion_gvhmr.npz")
-STATIC_CAM = os.environ.get("STATIC_CAM", "0") == "1"
+STATIC_CAM = os.environ.get("STATIC_CAM", "1") == "1"
 FPS = float(os.environ.get("FPS", "24"))
 
 
@@ -44,7 +44,18 @@ def run(cmd: str, tag: str):
         sys.exit(p.returncode)
 
 
-# 0. Fail fast before spending GPU time on downloads/installs
+# 0. Reassemble chunked SMPLX_NEUTRAL.npz if uploaded in <=25MB chunks (bypasses Jupyter 50MB PUT cap)
+if not os.path.exists(SMPLX_NPZ):
+    import glob
+    parts = sorted(glob.glob("/content/smplx.part.*"))
+    if parts:
+        print(f"[Setup] Reassembling {len(parts)} chunks -> {SMPLX_NPZ}", flush=True)
+        with open(SMPLX_NPZ, "wb") as out_f:
+            for pt in parts:
+                with open(pt, "rb") as in_f:
+                    out_f.write(in_f.read())
+
+# Fail fast before spending GPU time on downloads/installs
 for label, path in [("INPUT_VIDEO", INPUT_VIDEO), ("SMPLX_NEUTRAL.npz", SMPLX_NPZ)]:
     if not os.path.exists(path):
         print(
@@ -62,10 +73,10 @@ GVHMR_DIR = "/content/GVHMR"
 if not os.path.exists(GVHMR_DIR):
     run(f"git clone --depth 1 https://github.com/zju3dv/GVHMR.git {GVHMR_DIR}", "clone-gvhmr")
 
-# 2. Install lightweight inference dependencies (skips heavy C++ pytorch3d rasterizer build)
+# 2. Install lightweight inference dependencies (prebuilt wheels, skips slow C++ compiles)
 run(
-    "pip install -q lightning==2.3.0 hydra-core==1.3 hydra-zen hydra_colorlog rich "
-    "timm==0.9.12 einops smplx trimesh ultralytics==8.2.42 lapx av imageio==2.34.1 termcolor",
+    "pip install -q lightning hydra-core hydra-zen hydra_colorlog rich "
+    "timm einops smplx trimesh ultralytics lap av imageio ffmpeg-python yacs termcolor",
     "pip-deps",
 )
 run(f"pip install -q --no-deps -e {GVHMR_DIR}", "install-gvhmr-editable")
@@ -166,10 +177,39 @@ def rotation_6d_to_matrix(d6):
 def matrix_to_rotation_6d(matrix):
     batch_dim = matrix.size()[:-2]
     return matrix[..., :2, :].clone().reshape(batch_dim + (6,))
+
+def so3_exp_map(log_rot, eps=0.0001):
+    return axis_angle_to_matrix(log_rot)
+
+def so3_log_map(R, eps=0.0001, cos_bound=1e-4):
+    return matrix_to_axis_angle(R)
+
+def _axis_angle_rotation(axis, angle):
+    cos = torch.cos(angle)
+    sin = torch.sin(angle)
+    one = torch.ones_like(angle)
+    zero = torch.zeros_like(angle)
+    if axis == "X":
+        R_flat = (one, zero, zero, zero, cos, -sin, zero, sin, cos)
+    elif axis == "Y":
+        R_flat = (cos, zero, sin, zero, one, zero, -sin, zero, cos)
+    else:
+        R_flat = (cos, -sin, zero, sin, cos, zero, zero, zero, one)
+    return torch.stack(R_flat, -1).reshape(angle.shape + (3, 3))
+
+def euler_angles_to_matrix(euler_angles, convention):
+    matrices = [_axis_angle_rotation(c, e) for c, e in zip(convention, torch.unbind(euler_angles, -1))]
+    return torch.matmul(torch.matmul(matrices[0], matrices[1]), matrices[2])
 """
 with open(os.path.join(pkg_dir, "transforms.py"), "w") as f:
     f.write(transforms_py)
-print("[Shim] Installed pure-PyTorch pytorch3d.transforms shim at", pkg_dir)
+ops_dir = os.path.join(pkg_dir, "ops")
+os.makedirs(ops_dir, exist_ok=True)
+with open(os.path.join(ops_dir, "__init__.py"), "w") as f:
+    f.write("from . import knn\n")
+with open(os.path.join(ops_dir, "knn.py"), "w") as f:
+    f.write("def knn_points(*a, **k): raise NotImplementedError('knn not needed for GVHMR inference')\n")
+print("[Shim] Installed pure-PyTorch pytorch3d.transforms + ops.knn shim at", pkg_dir)
 '''
 with open("/content/install_p3d_shim.py", "w") as f:
     f.write(shim_code)
@@ -206,23 +246,53 @@ os.makedirs(os.path.dirname(smpl_dst), exist_ok=True)
 if not os.path.exists(smpl_dst):
     os.symlink(os.path.abspath(SMPL_PKL), smpl_dst)
 
-# 5. Run GVHMR inference ONLY (skips pytorch3d mesh video rendering — Blender handles 360° render!)
+# 5. Run GVHMR inference ONLY (directly calls hmr4d.utils.preproc — zero dependency on pytorch3d.renderer!)
 infer_py = rf'''
-import os, sys
+import os, shutil, sys, types
+os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"
 from pathlib import Path
 import torch
 from hydra import initialize_config_module, compose
 from hydra.utils import instantiate
 
+video_path = Path({INPUT_VIDEO!r})
+static_cam = {STATIC_CAM!r}
+
+# Stub unused viz/training-only imports eagerly pulled by register_store_gvhmr()
+class _StubMod(types.ModuleType):
+    __path__ = []
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return object
+
+for _mod in [
+    "pycolmap",
+    "wis3d",
+    "open3d",
+    "tensorboardX",
+    "ipdb",
+    "pytorch3d.renderer",
+    "pytorch3d.renderer.cameras",
+    "pytorch3d.structures",
+    "pytorch3d.structures.meshes",
+]:
+    if _mod not in sys.modules:
+        try:
+            __import__(_mod)
+        except Exception:
+            sys.modules[_mod] = _StubMod(_mod)
+
 os.chdir({GVHMR_DIR!r})
 sys.path.insert(0, {GVHMR_DIR!r})
 
 from hmr4d.configs import register_store_gvhmr
+from hmr4d.model.gvhmr.gvhmr_pl_demo import DemoPL  # noqa: F401 - registers model/gvhmr/gvhmr_pl_demo
 from hmr4d.utils.net_utils import detach_to_cpu
-from tools.demo.demo import run_preprocess, load_data_dict
-
-video_path = Path({INPUT_VIDEO!r})
-static_cam = {STATIC_CAM!r}
+from hmr4d.utils.video_io_utils import get_video_lwh
+from hmr4d.utils.preproc import Tracker, Extractor, VitPoseExtractor, SimpleVO
+from hmr4d.utils.geo.hmr_cam import get_bbx_xys_from_xyxy, estimate_K
+from hmr4d.utils.geo_transform import compute_cam_angvel
 
 with initialize_config_module(version_base="1.3", config_module="hmr4d.configs"):
     register_store_gvhmr()
@@ -240,12 +310,41 @@ with initialize_config_module(version_base="1.3", config_module="hmr4d.configs")
 Path(cfg.output_dir).mkdir(parents=True, exist_ok=True)
 Path(cfg.preprocess_dir).mkdir(parents=True, exist_ok=True)
 
-# Copy/link input video to cfg.video_path
-if not Path(cfg.video_path).exists():
-    os.symlink(str(video_path.resolve()), str(cfg.video_path))
+dst_vid = Path(cfg.video_path)
+if not dst_vid.exists():
+    shutil.copy2(str(video_path), str(dst_vid))
 
-run_preprocess(cfg)
-data = load_data_dict(cfg)
+length, width, height = get_video_lwh(dst_vid)
+print(f"[GVHMR] Video={{dst_vid}} L={{length}} W={{width}} H={{height}} static_cam={{static_cam}}", flush=True)
+
+# Preprocess: YOLO Tracker -> ViTPose -> HMR2 ViT Features -> optional SimpleVO
+tracker = Tracker()
+bbx_xyxy = tracker.get_one_track(str(dst_vid)).float()
+bbx_xys = get_bbx_xys_from_xyxy(bbx_xyxy, base_enlarge=1.2).float()
+del tracker
+torch.cuda.empty_cache()
+
+vitpose = VitPoseExtractor().extract(str(dst_vid), bbx_xys)
+torch.cuda.empty_cache()
+
+vit_features = Extractor().extract_video_features(str(dst_vid), bbx_xys)
+torch.cuda.empty_cache()
+
+if static_cam:
+    R_w2c = torch.eye(3).repeat(length, 1, 1)
+else:
+    vo_results = SimpleVO(str(dst_vid), scale=0.5, step=8, method="sift", f_mm=None).compute()
+    R_w2c = torch.from_numpy(vo_results[:, :3, :3])
+
+K_fullimg = estimate_K(width, height).repeat(length, 1, 1)
+data = {{
+    "length": torch.tensor(length),
+    "bbx_xys": bbx_xys,
+    "kp2d": vitpose,
+    "K_fullimg": K_fullimg,
+    "cam_angvel": compute_cam_angvel(R_w2c),
+    "f_imgseq": vit_features,
+}}
 
 model = instantiate(cfg.model, _recursive_=False)
 model.load_pretrained_model(cfg.ckpt_path)
@@ -271,7 +370,7 @@ run(
     f"--input /content/hmr4d_results.pt "
     f"--smpl-pkl '{SMPL_PKL}' "
     f"--output '{OUT_NPZ}' "
-    f"--coord y_up --fps {FPS}",
+    f"--coord gvhmr --fps {FPS}",
     "bridge-to-motionlock",
 )
 
