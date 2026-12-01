@@ -245,9 +245,18 @@ def load_smpl_params_file(input_path: str) -> dict:
     if transl is None:
         transl = np.zeros((T, 3), dtype=np.float32)
 
+    bp = body_pose.reshape(T, -1)
+    if bp.shape[1] == 63:
+        # GVHMR / SMPL-X predicts 21 body joints (63 dims); pad 2 SMPL dummy hand joints -> 69 dims
+        bp = np.concatenate([bp, np.zeros((T, 6), dtype=np.float32)], axis=1)
+    elif bp.shape[1] > 69:
+        bp = bp[:, :69]
+    elif bp.shape[1] != 69:
+        raise ValueError(f"Expected body_pose width 63 (SMPL-X/GVHMR) or 69 (SMPL), got {bp.shape[1]}")
+
     return {
         "global_orient": global_orient.reshape(T, 3),
-        "body_pose": body_pose.reshape(T, 69),
+        "body_pose": bp.astype(np.float32),
         "transl": transl.reshape(T, 3),
         "betas": betas,
     }

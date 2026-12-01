@@ -93,16 +93,18 @@ def test_gvhmr_bridge_contract():
     with tempfile.NamedTemporaryFile(suffix=".npz", delete=False) as tf:
         tmp_path = tf.name
     try:
+        # Test 63-dim GVHMR / SMPL-X body_pose auto-padding -> 69-dim SMPL
         np.savez(
             tmp_path,
             global_orient=np.zeros((T, 3), dtype=np.float32),
-            body_pose=np.zeros((T, 69), dtype=np.float32),
+            body_pose=np.zeros((T, 63), dtype=np.float32),
             transl=np.zeros((T, 3), dtype=np.float32),
             betas=np.zeros((10,), dtype=np.float32),
         )
         params = load_smpl_params_file(tmp_path)
     finally:
         os.remove(tmp_path)
+    assert params["body_pose"].shape == (T, 69), f"Expected 63->69 pad, got {params['body_pose'].shape}"
 
     out, stats = convert_smpl_params_to_motionlock(params, smpl, coord="y_up", fps=24.0)
     assert out["verts"].shape == (T, V, 3)
