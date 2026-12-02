@@ -4,7 +4,7 @@
 
 # MotionLock
 
-**Deterministic 2D & 3D motion-reference toolkit to lock choreography, props, and 360° camera orbits in Google Flow (`Omni 1.2 Flash`) and Grok — zero paid API keys, pure MIT.**
+**Deterministic 2D/3D motion-anchoring & `>20–60s` local-FFmpeg tail-frame video chaining toolkit (CLI + Stdio MCP + Agent Skill) for Google Flow (`Omni 1.2`), Muse, and Grok — macOS / Linux / Windows, pure MIT.**
 
 [繁體中文說明](README.zh-TW.md) · [Prompt Templates](PROMPTS.md)
 
@@ -31,11 +31,16 @@ Plain text-based "extend video" prompts often drift in lighting (night → day) 
 - **Dual Backends**:
   - `--backend gflow` — Official `gflow` CLI (`video edit` for Act 1 3D white-model lock → `video i2v --initial-frame` for Act 2..N), automatically wrapped in `xvfb-run` on Linux so headed browsers never steal desktop focus.
   - `--backend muse` — Connects cleanly to the user's own already-signed-in `https://muse.ai/` Chrome CDP tab (no Windows-only Electron app required, zero credentials stored).
-- **Zero-Drift Pipeline**: Local `ffmpeg` extracts the true final video frame (handles Google Flow's audio-longer-than-video container padding cleanly), generates per-act 3×2 QA contact sheets, checkpoints/resumes completed acts, drops duplicate join frames (`trim=start_frame=1`), crossfades audio (`acrossfade`), and normalizes loudness to `-16 LUFS`.
+- **Zero-Drift Pipeline**: Local `ffmpeg` extracts the true final video frame (handles Google Flow's audio-longer-than-video container padding via reverse-tail decode), generates per-act 3×2 QA contact sheets, checkpoints/resumes completed acts, supports `end_frame` scene-return locking (so aerial leaps land pixel-for-pixel back on the Act 1 location), drops duplicate join frames (`trim=start_frame=1`), crossfades audio (`acrossfade`), and normalizes loudness to `-16 LUFS`.
 - **Three Entrypoints**:
   1. **CLI**: `python3 -m chain.cli {probe,last-frame,sheet,stitch,run,mcp-config}`
   2. **Zero-Dep Stdio MCP Server**: `python3 -m chain.mcp_server` (pure Python 3.10+ stdlib JSON-RPC 2.0, works in Antigravity / Claude Code / Cursor)
   3. **Agent Skill**: [skills/motionlock-chain/SKILL.md](skills/motionlock-chain/SKILL.md)
+
+### Production Pitfalls Caught & Fixed in v0.4
+1. **Audio outlasting video on Flow MP4s**: Google Flow containers often pad audio ~0.04s past the final video frame, causing naive `ffmpeg -sseof -0.08` extraction to return 0 frames. `chain/ffmpeg_utils.py` reverses only the final 0.6s video tail (`-an -vf reverse -frames:v 1`) for guaranteed exact last-frame extraction.
+2. **Aerial landing scene drift**: Extending an aerial leap without anchoring the landing lets the model invent unrelated scenery (extra pavilions/lanterns). Set `"end_frame"` on the final act to an Act 1 bridge frame and re-run — checkpoint/resume skips Acts 1–2 at zero extra cost and lands pixel-for-pixel back on the original set.
+3. **Celebrity/IP false positives on reference images**: Avoid naming movie titles or directors in image/video prompts; describe original fictional characters cleanly so Flow's third-party IP guard never rejects your input frames.
 
 ### Quick Start (v0.4)
 

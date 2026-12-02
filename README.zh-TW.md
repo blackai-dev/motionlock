@@ -4,7 +4,7 @@
 
 # MotionLock（繁體中文）
 
-**用程式碼與真實 3D 骨架鎖死 Google Flow（`Omni 1.2 Flash`）與免費版 Grok 的動作、道具與 360° 繞鏡——免付費 API 金鑰、純 MIT 授權。**
+**結合 2D/3D 動作白模定錨與 `>20–60s` 本地 FFmpeg 真尾幀長片引擎（CLI + Stdio MCP + Agent Skill），跨平台通吃 Google Flow（`Omni 1.2`）、Muse 與 Grok——Mac / Linux / Windows 純 MIT 授權。**
 
 [English README](README.md) · [提示詞範本 (PROMPTS.md)](PROMPTS.md)
 
@@ -31,11 +31,16 @@
 - **雙後端通吃**：
   - `--backend gflow`：串接官方 `gflow` CLI（第 1 幕 `video edit` 吃白模 MP4 → 後續幕 `video i2v --initial-frame`），Linux 下自動包 `xvfb-run` 不跳前景搶焦點。
   - `--backend muse`：直連使用者自己已登入的 Chrome CDP 分頁（`https://muse.ai/`），**不用裝 Windows 限定 Electron App、零帳密儲存**。
-- **零漂移工程細節**：本地 `ffmpeg` 精準反轉尾段抽真尾幀（解決 Flow MP4 音軌長於視訊的坑）、每幕自動產 3×2 Contact Sheet 驗片、支援斷點續跑（哪幕歪了只重抽那幕）、本地去重幀 `trim=start_frame=1`＋`acrossfade` 音軌交疊＋`-16 LUFS` 響度拉齊。
+- **零漂移工程細節**：本地 `ffmpeg` 反轉尾段抽真尾幀（徹底解決 Flow MP4 音軌長於視訊的坑）、每幕自動產 3×2 Contact Sheet 驗片、支援斷點續跑（哪幕歪了只重抽那幕）、支援 `end_frame` 落地場景回鎖（高空飛躍後精準落回第 1 幕原場景）、本地去重幀 `trim=start_frame=1`＋`acrossfade` 音軌交疊＋`-16 LUFS` 響度拉齊。
 - **一包三吃**：
   1. **CLI**：`python3 -m chain.cli {probe,last-frame,sheet,stitch,run,mcp-config}`
   2. **零相依 Stdio MCP Server**：`python3 -m chain.mcp_server`（純 Python 3.10+ 標準庫 JSON-RPC 2.0，支援 Antigravity / Claude Code / Cursor）
   3. **Agent Skill**：[skills/motionlock-chain/SKILL.md](skills/motionlock-chain/SKILL.md)
+
+### v0.4 實測踩坑與內建解法
+1. **Flow MP4 音軌略長於視訊**：傳統 `ffmpeg -sseof -0.08` 常落空抽不到最後一幀；`chain/ffmpeg_utils.py` 改用尾段反轉取第 0 幀（`-sseof -0.6 -an -vf reverse -frames:v 1`）穩定命中。
+2. **飛天落地場景穿幫**：高空畫面往下接若只鎖起點，模型容易自己多畫出涼亭或石燈籠；在最終幕 manifest 加上 `"end_frame"` 指回第 1 幕原場景畫面並重跑，斷點續跑會自動跳過前兩幕（0 重複扣點），把人物精準送回原場景收勢。
+3. **參考圖觸發第三方內容保護**：提示詞避免寫電影名或導演名，改寫純原創角色描述即可避免誤判退點。
 
 ### 快速上手（v0.4）
 
