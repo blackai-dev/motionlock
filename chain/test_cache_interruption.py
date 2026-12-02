@@ -145,6 +145,9 @@ class PreflightTailTests(unittest.TestCase):
         # An interrupted commit leaves a1.mp4 newer than a1_lastframe.png, which a2's cache was built from.
         _make_synthetic_clip(self.out / "a1.mp4", "red", with_audio=True)
 
+        plan = runner.run_story_chain(self.manifest, self.out, dry_run=True)
+        self.assertEqual(plan["acts"][1]["input_last_frame"], str(self.out / "a1_lastframe.png"))
+
         predicted, actual, calls = self.preflight_vs_run("red")
         self.assertEqual(calls, 1)
         self.assertEqual(predicted, actual)

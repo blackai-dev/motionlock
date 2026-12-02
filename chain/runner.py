@@ -410,6 +410,8 @@ def _run_story_chain_impl(
     segment_paths: list[str] = []
     act_reports: list[dict[str, Any]] = []
     prev_last_frame: str | None = manifest.get("initial_frame")
+    # Preflight may hash a scratch tail that differs from the saved PNG; reports must still show the saved path.
+    prev_tail_for_fp = prev_last_frame
     prev_act_regenerated = False
     # Outputs (mp4 / sheet / last frame) of acts scheduled to regenerate; a later act that reads one of them is stale
     regenerating_outputs: set[Path] = set()
@@ -428,7 +430,9 @@ def _run_story_chain_impl(
 
         uses_prev_tail = (act_type == "extend") and not act.get("initial_frame")
         start_frame = act.get("initial_frame") or prev_last_frame
-        fp = compute_act_fingerprint(manifest, act, bname, act_type, start_frame)
+        fp = compute_act_fingerprint(
+            manifest, act, bname, act_type, act.get("initial_frame") or prev_tail_for_fp
+        )
 
         has_existing_mp4 = seg_mp4.exists() and seg_mp4.stat().st_size > 1024
         cached_fp = None
@@ -509,13 +513,13 @@ def _run_story_chain_impl(
                         )
                     sim_committed += act_budget_cap
             act_reports.append(record)
-            prev_last_frame = str(seg_last)
+            prev_last_frame = prev_tail_for_fp = str(seg_last)
             if can_reuse:
                 # A real run re-derives the tail and contact sheet from the reused MP4. If they differ from the saved
                 # PNGs (e.g. an interrupted commit), downstream acts hash the new files, so the preflight must too.
                 real_tail = extract_last_frame(seg_mp4, preflight_scratch / f"{act_id}_tail.png")
                 if _file_sha256(real_tail) != _file_sha256(seg_last):
-                    prev_last_frame = real_tail
+                    prev_tail_for_fp = real_tail
                     regenerating_outputs.add(seg_last.resolve())
                 real_sheet = make_contact_sheet(seg_mp4, preflight_scratch / f"{act_id}_sheet.png", cols=3, rows=2)
                 if _file_sha256(real_sheet) != _file_sha256(seg_sheet):
@@ -653,7 +657,7 @@ def _run_story_chain_impl(
         record["status"] = "ok"
         act_reports.append(record)
         segment_paths.append(str(seg_mp4))
-        prev_last_frame = str(seg_last)
+        prev_last_frame = prev_tail_for_fp = str(seg_last)
 
     final_sheet = _safe_child_path(out_root, f"{final_mp4.stem}_12f.png", "final_sheet")
     committed_now = sim_committed if dry_run else _ledger_committed_total(ledger)
