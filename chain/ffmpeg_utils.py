@@ -59,24 +59,32 @@ def probe_video(video_path: str | os.PathLike) -> dict:
 
 
 def extract_last_frame(video_path: str | os.PathLike, out_png: str | os.PathLike) -> str:
-    """Extract the exact final frame of a video to PNG for pixel-locked I2V chaining."""
+    """Extract the exact final video frame to PNG, even when audio outlasts video (e.g. Google Flow MP4s)."""
     vp = str(video_path)
     op = Path(out_png)
     op.parent.mkdir(parents=True, exist_ok=True)
-    # Use -sseof -0.08 with -update 1 so ffmpeg reliably writes the final decoded frame even on variable-length audio tracks
+    if op.exists():
+        op.unlink()
+
+    # Fast path: seek 0.6s before EOF, reverse only that tiny tail (~15 frames), take frame 0 = exact last video frame.
     try:
         _run([
             "ffmpeg", "-y", "-v", "error",
-            "-sseof", "-0.08", "-i", vp,
-            "-frames:v", "1", str(op),
+            "-sseof", "-0.6", "-i", vp,
+            "-an", "-vf", "reverse", "-frames:v", "1", str(op),
         ])
     except RuntimeError:
+        pass
+
+    # Fallback: exact frame-index selection from ffprobe nb_frames
+    if not op.exists() or op.stat().st_size == 0:
         info = probe_video(vp)
         last_idx = max(0, info["nb_frames"] - 1)
         _run([
             "ffmpeg", "-y", "-v", "error", "-i", vp,
-            "-vf", f"select='eq(n\\,{last_idx})'", "-vsync", "0", "-frames:v", "1", str(op),
+            "-an", "-vf", f"select='eq(n\\,{last_idx})'", "-vsync", "0", "-frames:v", "1", str(op),
         ])
+
     if not op.exists() or op.stat().st_size == 0:
         raise RuntimeError(f"Failed to extract last frame from {vp}")
     return str(op.resolve())
