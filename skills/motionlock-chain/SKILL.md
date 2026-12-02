@@ -1,11 +1,11 @@
 ---
 name: motionlock-chain
-description: Cross-platform (macOS/Linux/Windows) local-FFmpeg tail-frame video chaining engine for MotionLock v0.4. Anchor Act 1 with 3D GVHMR white-model choreography, then chain >20s seamless multi-act short films on Google Flow (gflow CLI) or Muse (Chrome CDP) with pixel-locked last-frame I2V, automatic contact-sheet QA, and duplicate-frame-free stitching.
+description: Cross-platform (macOS/Linux) local-FFmpeg tail-frame video chaining engine for MotionLock v0.4. Anchor Act 1 with 3D GVHMR white-model choreography, then chain >20s seamless multi-act short films on Google Flow (gflow CLI) or Muse (Chrome CDP) with pixel-locked last-frame I2V, automatic contact-sheet QA, and duplicate-frame-free stitching.
 ---
 
 # MotionLock Chain (`v0.4`)
 
-Build >20–60s coherent, zero-drift AI short films across **macOS, Linux, and Windows** using standard local `ffmpeg` + either **Google Flow (`gflow` CLI >= 0.111.0)** or **Muse (`https://muse.ai/` via user's own signed-in Chrome CDP)**.
+Build >20–60s coherent, zero-drift AI short films across **macOS and Linux** using standard local `ffmpeg` + either **Google Flow (`gflow` CLI >= 0.111.0)** or **Muse (`https://muse.ai/` via user's own signed-in Chrome CDP)**. Windows is not supported.
 
 ## Why Local FFmpeg Tail-Frame Locking Works
 

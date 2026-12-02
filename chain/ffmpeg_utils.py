@@ -2,7 +2,7 @@
 """
 MotionLock v0.4 — Cross-Platform Local FFmpeg Utilities (MIT)
 
-Works on macOS, Linux, and Windows with standard ffmpeg/ffprobe on PATH:
+Works on macOS and Linux with standard ffmpeg/ffprobe on PATH:
   - probe_video(): inspect resolution, fps, duration, frame count, audio stream
   - extract_last_frame(): pixel-exact final frame PNG for zero-seam I2V chaining
   - make_contact_sheet(): evenly spaced grid PNG for visual QA before extending

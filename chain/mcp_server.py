@@ -2,7 +2,7 @@
 """
 MotionLock v0.4 — Zero-Dependency Stdio MCP Server (JSON-RPC 2.0, MIT)
 
-Works out-of-the-box on macOS, Linux, and Windows with Python 3.10+ (no FastMCP install required).
+Works out-of-the-box on macOS and Linux with Python 3.10+ (no FastMCP install required).
 Exposes local-FFmpeg tail-frame chaining tools for both Muse (Chrome CDP) and Google Flow (`gflow` CLI):
   - motionlock_probe_video
   - motionlock_extract_last_frame
