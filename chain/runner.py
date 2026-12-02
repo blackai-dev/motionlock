@@ -554,8 +554,9 @@ def _run_story_chain_impl(
                             extra_refs=act.get("ref_images") or (),
                         )
 
-                # Verify temp output is a valid playable video BEFORE atomically replacing cached MP4 + meta
                 probe_video(seg_tmp_mp4)
+                # Remove the old fingerprint before replacing the video to prevent mismatched pairs.
+                seg_meta_json.unlink(missing_ok=True)
                 os.replace(seg_tmp_mp4, seg_mp4)
                 _atomic_write_json(seg_meta_json, {"id": act_id, "fingerprint": fp, "budget_cap": act_budget_cap})
                 if ledger_entry is not None:
