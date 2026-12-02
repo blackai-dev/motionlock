@@ -90,6 +90,46 @@ def extract_last_frame(video_path: str | os.PathLike, out_png: str | os.PathLike
     return str(op.resolve())
 
 
+def extract_first_frame(video_path: str | os.PathLike, out_png: str | os.PathLike) -> str:
+    """Extract frame 0 of a video to PNG for seam verification."""
+    vp = str(video_path)
+    op = Path(out_png)
+    op.parent.mkdir(parents=True, exist_ok=True)
+    _run([
+        "ffmpeg", "-y", "-v", "error", "-i", vp,
+        "-an", "-frames:v", "1", str(op),
+    ])
+    if not op.exists() or op.stat().st_size == 0:
+        raise RuntimeError(f"Failed to extract first frame from {vp}")
+    return str(op.resolve())
+
+
+def measure_seam_mae(frame_a_png: str | os.PathLike, frame_b_png: str | os.PathLike, size: str = "160x90") -> float:
+    """
+    Compute mean absolute RGB difference (0.0 = identical, 255.0 = max opposite) between
+    segment k-1's last frame and segment k's first frame using ffmpeg raw RGB24 decode (no extra deps).
+    """
+    def _decode_rgb(path: str | os.PathLike) -> bytes:
+        proc = subprocess.run(
+            [
+                "ffmpeg", "-v", "error", "-i", str(path),
+                "-vf", f"scale={size}", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+            ],
+            capture_output=True,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            raise RuntimeError(f"Failed to decode RGB seam frame {path}: {proc.stderr.decode(errors='ignore')}")
+        return proc.stdout
+
+    a = _decode_rgb(frame_a_png)
+    b = _decode_rgb(frame_b_png)
+    n = min(len(a), len(b))
+    if n == 0:
+        return 255.0
+    total = sum(abs(x - y) for x, y in zip(a[:n], b[:n]))
+    return round(total / n, 3)
+
+
 def make_contact_sheet(
     video_path: str | os.PathLike,
     out_png: str | os.PathLike,
@@ -126,18 +166,23 @@ def stitch_chain(
     fps: int = 24,
     width: int = 1280,
     height: int = 720,
-    drop_join_duplicate: bool = True,
+    drop_join_duplicate: bool | str = "auto",
+    seam_dup_threshold_mae: float = 18.0,
     audio_xfade_sec: float = 0.08,
     loudnorm: bool = True,
     crf: int = 16,
 ) -> dict:
     """
-    Seamlessly concatenate chained video segments locally:
+    Concatenate chained video segments locally with seam verification:
       - Normalizes fps, scale, SAR=1
-      - Drops duplicate frame 0 on segments 1..N-1 (where segment k starts on segment k-1's last frame)
+      - Measures RGB MAE between prev_last_frame and next_first_frame at every join
+      - Under drop_join_duplicate='auto' (default), drops next frame 0 ONLY when seam MAE <= threshold
+        (flags `seam_warning: True` if the model deviated at frame 0 instead of blindly dropping it)
       - Crossfades audio cleanly across seams (generates silent tracks for muted segments if mixed)
       - Optionally normalizes final loudness to -16 LUFS for social playback
     """
+    import tempfile
+
     segs = [str(Path(p).resolve()) for p in segment_paths]
     if not segs:
         raise ValueError("stitch_chain requires at least 1 segment")
@@ -156,7 +201,32 @@ def stitch_chain(
             cmd += ["-an"]
         cmd += ["-movflags", "+faststart", str(op)]
         _run(cmd)
-        return probe_video(op)
+        meta = probe_video(op)
+        meta["seams"] = []
+        return meta
+
+    # Verify every seam before deciding whether to drop duplicate join frame 0
+    seam_reports: list[dict] = []
+    drop_flags: list[bool] = [False] * len(segs)
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        for idx in range(1, len(segs)):
+            prev_last = extract_last_frame(segs[idx - 1], tmp / f"prev_{idx}.png")
+            next_first = extract_first_frame(segs[idx], tmp / f"next_{idx}.png")
+            mae = measure_seam_mae(prev_last, next_first)
+            if drop_join_duplicate == "auto":
+                should_drop = mae <= seam_dup_threshold_mae
+            else:
+                should_drop = bool(drop_join_duplicate)
+            drop_flags[idx] = should_drop
+            seam_reports.append({
+                "join_index": idx,
+                "from": Path(segs[idx - 1]).name,
+                "to": Path(segs[idx]).name,
+                "mae_rgb": mae,
+                "dropped_dup_frame": should_drop,
+                "seam_warning": mae > seam_dup_threshold_mae,
+            })
 
     any_audio = any(inf["has_audio"] for inf in infos)
     inputs: list[str] = []
@@ -170,7 +240,7 @@ def stitch_chain(
 
     for idx, inf in enumerate(infos):
         v_chain = f"[{idx}:v]fps={fps},scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
-        if idx > 0 and drop_join_duplicate:
+        if drop_flags[idx]:
             v_chain += ",trim=start_frame=1"
         v_chain += f",setpts=PTS-STARTPTS[v{idx}]"
         filters.append(v_chain)
@@ -179,13 +249,13 @@ def stitch_chain(
         if any_audio:
             dur = max(0.2, inf["duration"])
             if inf["has_audio"]:
-                start_a = trim_sec if (idx > 0 and drop_join_duplicate) else 0.0
+                start_a = trim_sec if drop_flags[idx] else 0.0
                 end_a = max(start_a + 0.15, dur)
                 filters.append(
                     f"[{idx}:a]aresample=48000,aformat=channel_layouts=stereo,atrim={start_a:.4f}:{end_a:.4f},asetpts=PTS-STARTPTS[a{idx}]"
                 )
             else:
-                sil_dur = max(0.15, dur - (trim_sec if (idx > 0 and drop_join_duplicate) else 0.0))
+                sil_dur = max(0.15, dur - (trim_sec if drop_flags[idx] else 0.0))
                 filters.append(
                     f"anullsrc=r=48000:cl=stereo:d={sil_dur:.4f}[a{idx}]"
                 )
@@ -216,4 +286,6 @@ def stitch_chain(
         cmd += ["-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf), "-preset", "medium", "-movflags", "+faststart", str(op)]
 
     _run(cmd)
-    return probe_video(op)
+    meta = probe_video(op)
+    meta["seams"] = seam_reports
+    return meta

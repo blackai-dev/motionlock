@@ -84,7 +84,7 @@ def main(argv: list[str] | None = None) -> int:
             fps=args.fps,
             width=args.width,
             height=args.height,
-            drop_join_duplicate=not args.keep_dup_frame,
+            drop_join_duplicate=False if args.keep_dup_frame else "auto",
             audio_xfade_sec=args.xfade,
             loudnorm=not args.no_loudnorm,
         )

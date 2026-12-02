@@ -18,7 +18,7 @@
 
 <img src="assets/v04_dual_21s_chain.jpg" width="760" alt="Top: Google Flow Omni 1.2 21.25s Snow-Maple Ice Sword | Bottom: Muse 20.9s Volcanic Flame-Lightning">
 
-*v0.4: Anchor Act 1 (`0–5.3s`) with GVHMR + FootLock 3D white-model choreography → chain Act 2..N (`>21s`) via local FFmpeg pixel-exact tail-frame locking on **Google Flow** or **Muse** — zero face/lighting drift, cross-platform MIT (`macOS / Linux / Windows`).*
+*v0.4: Anchor Act 1 (`0–5.3s`) with GVHMR + FootLock 3D white-model choreography → chain Act 2..N (`>21s`) via local FFmpeg tail-frame anchoring + seam-MAE verification on **Google Flow** or **Muse** — cross-platform MIT (`macOS / Linux / Windows`).*
 
 </div>
 
@@ -26,12 +26,16 @@
 
 ## v0.4: Cross-Platform Tail-Frame Chaining CLI + Stdio MCP + Skill (`>20–60s` Films)
 
-Plain text-based "extend video" prompts often drift in lighting (night → day) or character identity across segments. **MotionLock v0.4 (`chain/`)** pairs **v0.3 3D white-model anchoring** with deterministic **local `ffmpeg` pixel-exact tail-frame I2V chaining** across **macOS, Linux, and Windows**:
+Plain text-based "extend video" prompts often drift in lighting (night → day) or character identity across segments. **MotionLock v0.4 (`chain/`)** pairs **v0.3 3D white-model anchoring** with deterministic **local `ffmpeg` tail-frame extraction, seam-MAE verification, and resumable multi-act orchestration** across **macOS, Linux, and Windows**:
 
 - **Dual Backends**:
-  - `--backend gflow` — Official `gflow` CLI (`video edit` for Act 1 3D white-model lock → `video i2v --initial-frame` for Act 2..N), automatically wrapped in `xvfb-run` on Linux so headed browsers never steal desktop focus.
+  - `--backend gflow` — Official `gflow` CLI (`video edit` for Act 1 3D white-model lock → `video i2v --initial-frame` / `--end-frame` for Act 2..N), automatically wrapped in `xvfb-run` on Linux so headed browsers never steal desktop focus.
   - `--backend muse` — Connects cleanly to the user's own already-signed-in `https://muse.ai/` Chrome CDP tab (no Windows-only Electron app required, zero credentials stored).
-- **Zero-Drift Pipeline**: Local `ffmpeg` extracts the true final video frame (handles Google Flow's audio-longer-than-video container padding via reverse-tail decode), generates per-act 3×2 QA contact sheets, checkpoints/resumes completed acts, supports `end_frame` scene-return locking (so aerial leaps land pixel-for-pixel back on the Act 1 location), drops duplicate join frames (`trim=start_frame=1`), crossfades audio (`acrossfade`), and normalizes loudness to `-16 LUFS`.
+- **Hardened Engineering Pipeline**:
+  - **True Total Budget Cap (`max_total_credits`)**: Tracks committed credit ceiling across all non-skipped acts so multi-act runs never exceed manifest budget.
+  - **SHA-256 Input-Fingerprint Caching**: Skips regeneration ONLY when output MP4 exists and prompt, parameters, and every input file hash match `<act_id>.meta.json`.
+  - **Path Confinement & Strict Dry-Run**: Blocks path traversal in `act_id` / `output_filename` and validates act types, files, and budget before touching any backend.
+  - **Seam-MAE Verification & `end_frame` Return Lock**: Local `ffmpeg` extracts the final video frame via reverse-tail decode, computes RGB MAE at every join (dropping frame 0 under `auto` ONLY when MAE ≤ 18, otherwise keeping frame 0 and emitting `seam_warning`), outputs 3×2 contact sheets for human/VLM visual QA, crossfades audio (`acrossfade`), and normalizes loudness to `-16 LUFS`.
 - **Three Entrypoints**:
   1. **CLI**: `python3 -m chain.cli {probe,last-frame,sheet,stitch,run,mcp-config}`
   2. **Zero-Dep Stdio MCP Server**: `python3 -m chain.mcp_server` (pure Python 3.10+ stdlib JSON-RPC 2.0, works in Antigravity / Claude Code / Cursor)

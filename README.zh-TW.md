@@ -18,20 +18,24 @@
 
 <img src="assets/v04_dual_21s_chain.jpg" width="760" alt="上：Google Flow Omni 1.2 21.25 秒暴雪血楓冰封千劍｜下：Muse 20.9 秒暗夜火山萬劍歸宗">
 
-*v0.4：先用 v0.3 GVHMR + FootLock 3D 白模把第 1 幕（`0–5.3s`）物理定錨，再用本地 `ffmpeg` 像素級真尾幀接續第 2～N 幕，在 **Google Flow** 與 **Muse** 上都實測跑出 `>21 秒` 零臉部漂移、零天色跳變的無縫短片（Mac / Linux / Windows 純 MIT）。*
+*v0.4：先用 v0.3 GVHMR + FootLock 3D 白模把第 1 幕（`0–5.3s`）物理定錨，再用本地 `ffmpeg` 尾幀接續＋接縫 RGB MAE 檢驗與 Contact Sheet 驗片，在 **Google Flow** 與 **Muse** 上實測串出 `>21 秒` 連貫短片（Mac / Linux / Windows 純 MIT）。*
 
 </div>
 
 ---
 
-## v0.4：跨平台本地 FFmpeg 真尾幀長片引擎（CLI + MCP + Skill，20–60s 無縫短片）
+## v0.4：跨平台本地 FFmpeg 真尾幀長片引擎（CLI + MCP + Skill，20–60s 連貫短片）
 
-直接用文字請 AI「續長影片」很容易在切點變天或主角換臉。**MotionLock v0.4（`chain/`）** 把「**v0.3 3D 白模起手定錨**」結合「**本地 `ffmpeg` 精準抽最後 1 幀當下一段 `first_frame`（I2V）**」，跨 **macOS / Linux / Windows** 通吃：
+直接用文字請 AI「續長影片」很容易在切點變天或主角換臉。**MotionLock v0.4（`chain/`）** 把可控的工程環節——「**v0.3 3D 白模起手定錨**」、「**本地 `ffmpeg` 尾幀抽取**」、「**接縫誤差檢驗**」與「**指紋斷點續跑**」——打包成跨 **macOS / Linux / Windows** 的 CLI 與 MCP 引擎：
 
 - **雙後端通吃**：
-  - `--backend gflow`：串接官方 `gflow` CLI（第 1 幕 `video edit` 吃白模 MP4 → 後續幕 `video i2v --initial-frame`），Linux 下自動包 `xvfb-run` 不跳前景搶焦點。
+  - `--backend gflow`：串接官方 `gflow` CLI（第 1 幕 `video edit` 吃白模 MP4 → 後續幕 `video i2v --initial-frame` / `--end-frame`），Linux 下自動包 `xvfb-run` 不跳前景搶焦點。
   - `--backend muse`：直連使用者自己已登入的 Chrome CDP 分頁（`https://muse.ai/`），**不用裝 Windows 限定 Electron App、零帳密儲存**。
-- **零漂移工程細節**：本地 `ffmpeg` 反轉尾段抽真尾幀（徹底解決 Flow MP4 音軌長於視訊的坑）、每幕自動產 3×2 Contact Sheet 驗片、支援斷點續跑（哪幕歪了只重抽那幕）、支援 `end_frame` 落地場景回鎖（高空飛躍後精準落回第 1 幕原場景）、本地去重幀 `trim=start_frame=1`＋`acrossfade` 音軌交疊＋`-16 LUFS` 響度拉齊。
+- **工程防呆與接縫驗證**：
+  - **真正總預算上限（`max_total_credits`）**：跨幕累計剩餘額度傳給每幕 `--max-credits`，多幕總消耗絕不超支。
+  - **SHA-256 輸入指紋快取**：只有輸出檔存在且 prompt、設定與所有輸入檔雜湊完全吻合 `<act_id>.meta.json` 才跳過重跑，改任何參數自動失效重算。
+  - **路徑防越界＋完整 `dry-run`**：阻擋 `act_id` / `output_filename` 路徑穿越，`dry-run` 即先檢查幕類型、檔案存在與總預算。
+  - **接縫 RGB MAE 實測＋`end_frame` 落地回鎖**：本地 `ffmpeg` 尾段反轉抽最後 1 幀、計算每處接縫 RGB MAE（`auto` 模式下僅於 MAE ≤ 18 才去重幀，超標則保留原幀並輸出 `seam_warning`）、每幕產 3×2 Contact Sheet 供人工／VLM 驗片，搭配 `acrossfade` 與 `-16 LUFS` 響度拉齊。
 - **一包三吃**：
   1. **CLI**：`python3 -m chain.cli {probe,last-frame,sheet,stitch,run,mcp-config}`
   2. **零相依 Stdio MCP Server**：`python3 -m chain.mcp_server`（純 Python 3.10+ 標準庫 JSON-RPC 2.0，支援 Antigravity / Claude Code / Cursor）

@@ -73,23 +73,22 @@ class GFlowBackend:
             raise RuntimeError(f"gflow exited with code {proc.returncode}:\n{output[-1200:]}")
         return output
 
-    def render_anchor(
+    def build_anchor_args(
         self,
         whitebox_mp4: str,
         prompt: str,
         out_mp4: str,
         ref_images: Sequence[str] = (),
-    ) -> str:
-        """Act 1: Lock 3D white-model MP4 choreography & camera via `gflow video edit`."""
-        op = Path(out_mp4)
-        op.parent.mkdir(parents=True, exist_ok=True)
+        max_credits: int | None = None,
+    ) -> list[str]:
+        cap = self.max_credits if max_credits is None else int(max_credits)
         args = [
             "video", "edit", str(Path(whitebox_mp4).resolve()), prompt,
             "--model", self.model,
             "--aspect", self.aspect,
             "--resolution", self.resolution,
-            "--max-credits", str(self.max_credits),
-            "--out-file", str(op.resolve()),
+            "--max-credits", str(cap),
+            "--out-file", str(Path(out_mp4).resolve()),
         ]
         for ref in ref_images[:5]:
             args += ["--ref", str(Path(ref).resolve())]
@@ -97,6 +96,50 @@ class GFlowBackend:
             args += ["--project", self.project_id]
         elif self.project_name:
             args += ["--project-name", self.project_name]
+        return args
+
+    def build_extend_args(
+        self,
+        last_frame_png: str,
+        prompt: str,
+        out_mp4: str,
+        duration: int = 8,
+        end_frame_png: str | None = None,
+        max_credits: int | None = None,
+    ) -> list[str]:
+        cap = self.max_credits if max_credits is None else int(max_credits)
+        args = [
+            "video", "i2v",
+            "--initial-frame", str(Path(last_frame_png).resolve()),
+            prompt,
+            "--model", self.model,
+            "--aspect", self.aspect,
+            "--duration", str(int(duration)),
+            "--max-credits", str(cap),
+            "--out-file", str(Path(out_mp4).resolve()),
+        ]
+        if self.model in ("omni-1.2-flash", "omni-flash") and self.resolution:
+            args += ["--resolution", self.resolution]
+        if end_frame_png:
+            args += ["--end-frame", str(Path(end_frame_png).resolve())]
+        if self.project_id:
+            args += ["--project", self.project_id]
+        elif self.project_name:
+            args += ["--project-name", self.project_name]
+        return args
+
+    def render_anchor(
+        self,
+        whitebox_mp4: str,
+        prompt: str,
+        out_mp4: str,
+        ref_images: Sequence[str] = (),
+        max_credits: int | None = None,
+    ) -> str:
+        """Act 1: Lock 3D white-model MP4 choreography & camera via `gflow video edit`."""
+        op = Path(out_mp4)
+        op.parent.mkdir(parents=True, exist_ok=True)
+        args = self.build_anchor_args(whitebox_mp4, prompt, str(op), ref_images=ref_images, max_credits=max_credits)
         self._run_gflow(args)
         if not op.exists():
             raise RuntimeError(f"gflow video edit succeeded but output missing: {op}")
@@ -109,29 +152,14 @@ class GFlowBackend:
         out_mp4: str,
         duration: int = 8,
         end_frame_png: str | None = None,
+        max_credits: int | None = None,
     ) -> str:
-        """Act 2..N: Pixel-locked I2V continuation via `gflow video i2v --initial-frame`."""
+        """Act 2..N: Tail-frame-anchored I2V continuation via `gflow video i2v --initial-frame`."""
         op = Path(out_mp4)
         op.parent.mkdir(parents=True, exist_ok=True)
-        args = [
-            "video", "i2v",
-            "--initial-frame", str(Path(last_frame_png).resolve()),
-            prompt,
-            "--model", self.model,
-            "--aspect", self.aspect,
-            "--duration", str(int(duration)),
-            "--max-credits", str(self.max_credits),
-            "--out-file", str(op.resolve()),
-        ]
-        # Only Omni Flash models expose the --resolution row in gflow video i2v
-        if self.model in ("omni-1.2-flash", "omni-flash") and self.resolution:
-            args += ["--resolution", self.resolution]
-        if end_frame_png:
-            args += ["--end-frame", str(Path(end_frame_png).resolve())]
-        if self.project_id:
-            args += ["--project", self.project_id]
-        elif self.project_name:
-            args += ["--project-name", self.project_name]
+        args = self.build_extend_args(
+            last_frame_png, prompt, str(op), duration=duration, end_frame_png=end_frame_png, max_credits=max_credits
+        )
         self._run_gflow(args)
         if not op.exists():
             raise RuntimeError(f"gflow video i2v succeeded but output missing: {op}")
