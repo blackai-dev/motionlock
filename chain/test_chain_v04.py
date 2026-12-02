@@ -174,15 +174,15 @@ def test_transactional_budget_cache_legacy_and_seam_gate() -> None:
         except RuntimeError:
             pass
         assert mock_fail.calls[0]["max_credits"] == 60
-        # Retry: ledger already reserved 60 -> Act 1 retry gets ONLY 40, then Act 2 blocked (budget exhausted at 100!)
+        # Retry: ledger already reserved 60 -> preflight sees Act 2 can never be funded (60 + 40 + 0 left)
+        # and halts BEFORE spending anything on Act 1 (0 backend calls). Total allowed never exceeds 100.
         mock_retry = _MockGFlowBackend(["navy", "navy"])
         try:
             run_story_chain(m_bud, bud_dir, backend_override=mock_retry)
-            raise AssertionError("Expected budget exhaustion before Act 2")
+            raise AssertionError("Expected budget exhaustion in preflight")
         except ValueError as e:
             assert "exhausted" in str(e).lower()
-            assert len(mock_retry.calls) == 1 and mock_retry.calls[0]["max_credits"] == 40
-            # Total allowed across retries: 60 + 40 = 100 (NEVER 160!)
+            assert len(mock_retry.calls) == 0
 
         # P1 #3: Legacy unfingerprinted MP4 guard (refuses silent overwrite!)
         leg_dir = tmp / "leg_out"
@@ -280,6 +280,118 @@ def test_transactional_budget_cache_legacy_and_seam_gate() -> None:
         print("✅ All 7 P1/P2 transactional safety + budget ledger + atomic cache + seam gate + hero_ref tests PASS")
 
 
+def _raises(exc_type, fn, needle: str = "") -> None:
+    try:
+        fn()
+    except exc_type as e:
+        assert needle.lower() in str(e).lower(), str(e)
+        return
+    raise AssertionError(f"expected {exc_type.__name__}")
+
+
+def test_residual_boundary_regressions() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        wb = tmp / "wb.mp4"
+        _make_synthetic_clip(wb, "navy", duration=1.0, with_audio=False)
+        png = tmp / "f.png"
+        extract_last_frame(wb, png)
+
+        def anchor(i="act1", **kw):
+            return {"id": i, "type": "anchor", "whitebox_mp4": str(wb), "prompt": i, **kw}
+
+        def extend(i, **kw):
+            return {"id": i, "type": "extend", "prompt": i, **kw}
+
+        # R1: corrupt ledger fails closed (no budget reset, 0 calls)
+        d = tmp / "r1"
+        d.mkdir()
+        (d / "budget_ledger.json").write_text("{not json", encoding="utf-8")
+        m = {"name": "r1", "backend": "gflow", "max_total_credits": 100, "acts": [anchor()]}
+        mk = _MockGFlowBackend(["navy"])
+        _raises(RuntimeError, lambda: run_story_chain(m, d, backend_override=mk), "ledger")
+        assert len(mk.calls) == 0
+
+        # R2: legacy MP4 on act2 halts BEFORE act1 is dispatched
+        d = tmp / "r2"
+        d.mkdir()
+        _make_synthetic_clip(d / "act2.mp4", "navy", duration=1.0)
+        m = {"name": "r2", "backend": "gflow", "max_total_credits": 200, "acts": [anchor(), extend("act2")]}
+        mk = _MockGFlowBackend(["navy", "navy"])
+        _raises(RuntimeError, lambda: run_story_chain(m, d, backend_override=mk), "legacy")
+        assert len(mk.calls) == 0
+
+        # R3: mixed explicit/implicit per-act caps exceeding total are rejected up front
+        m = {"name": "r3", "backend": "gflow", "max_total_credits": 100,
+             "acts": [anchor(max_credits=100), extend("act2")]}
+        mk = _MockGFlowBackend(["navy", "navy"])
+        _raises(ValueError, lambda: run_story_chain(m, tmp / "r3", backend_override=mk), "exhausted")
+        assert len(mk.calls) == 0
+
+        # R4: missing manifest.initial_frame rejected up front; nothing reserved in ledger
+        m = {"name": "r4", "backend": "gflow", "initial_frame": str(tmp / "nope.png"),
+             "acts": [extend("act1")]}
+        mk = _MockGFlowBackend(["navy"])
+        _raises(FileNotFoundError, lambda: run_story_chain(m, tmp / "r4", backend_override=mk))
+        assert len(mk.calls) == 0 and not (tmp / "r4" / "budget_ledger.json").exists()
+
+        # R5: gflow anchor using initial_frame gets the same duration validation
+        m = {"name": "r5", "backend": "gflow",
+             "acts": [{"id": "act1", "type": "anchor", "initial_frame": str(png), "duration": 99, "prompt": "x"}]}
+        _raises(ValueError, lambda: run_story_chain(m, tmp / "r5", dry_run=True), "duration")
+
+        # R6: reused (cached) act must reset the cascade flag -> act3 is NOT falsely invalidated
+        d = tmp / "r6"
+        acts = [anchor("a1"), {"id": "a2", "type": "anchor", "whitebox_mp4": str(wb), "prompt": "a2 v1"}, extend("a3")]
+        m = {"name": "r6", "backend": "gflow", "max_total_credits": 1200, "max_credits_per_act": 100, "acts": acts}
+        run_story_chain(m, d, fail_on_seam_warning=False, backend_override=_MockGFlowBackend(["navy"]))
+        acts[0]["prompt"] = "a1 v2"  # only a1 changes; a2 (whitebox anchor) reused; a3 follows a2's tail
+        plan = run_story_chain(m, d, dry_run=True)
+        assert [a["would_skip_cached"] for a in plan["acts"]] == [False, True, True], plan["acts"]
+        assert plan["acts"][2]["cascaded_invalidation"] is False
+
+        # R7: --adopt-legacy must not poison cache when the act is regenerated by cascade and that regen fails
+        d = tmp / "r7"
+        d.mkdir()
+        _make_synthetic_clip(d / "act2.mp4", "navy", duration=1.0)
+        m = {"name": "r7", "backend": "gflow", "max_total_credits": 300, "acts": [anchor(), extend("act2")]}
+        mk = _MockGFlowBackend(["navy", "navy"], fail_on_call=1)
+        _raises(RuntimeError, lambda: run_story_chain(m, d, adopt_legacy=True, backend_override=mk), "simulated")
+        assert not (d / "act2.meta.json").exists()
+        mk2 = _MockGFlowBackend(["navy", "navy"])
+        _raises(RuntimeError, lambda: run_story_chain(m, d, backend_override=mk2), "legacy")
+        assert len(mk2.calls) == 0
+
+        # R8: mid-chain whitebox anchor (intentional scene cut) must not trip the seam gate
+        d = tmp / "r8"
+        m = {"name": "r8", "backend": "gflow", "max_total_credits": 400,
+             "acts": [anchor("a1"), {"id": "a2", "type": "anchor", "whitebox_mp4": str(wb), "prompt": "cut"}]}
+        mk = _MockGFlowBackend(["red", "blue"])
+        res = run_story_chain(m, d, fail_on_seam_warning=True, backend_override=mk)
+        assert len(mk.calls) == 2 and "seam_mae_rgb" not in res["acts"][1]
+
+        # R9: seam gate defaults ON for gflow; --no / explicit False and manifest value are honoured
+        def seam_run(name, manifest_extra, arg):
+            mm = {"name": name, "backend": "gflow", "max_total_credits": 300,
+                  "acts": [anchor(), extend("act2"), extend("act3")], **manifest_extra}
+            b = _MockGFlowBackend(["red", "blue", "green"])
+            try:
+                run_story_chain(mm, tmp / name, fail_on_seam_warning=arg, backend_override=b)
+            except RuntimeError as e:
+                assert "seam gate halted" in str(e).lower()
+            return len(b.calls)
+        assert seam_run("r9a", {}, None) == 2
+        assert seam_run("r9b", {"fail_on_seam_warning": False}, None) == 3
+        assert seam_run("r9c", {"fail_on_seam_warning": True}, None) == 2
+        assert seam_run("r9d", {}, False) == 3
+
+        # R10: MCP schema must not carry a False default that would override the manifest
+        from chain.mcp_server import TOOLS
+        schema = next(t for t in TOOLS if t["name"] == "motionlock_run_story_chain")["inputSchema"]
+        assert "default" not in schema["properties"]["fail_on_seam_warning"]
+        print("✅ Residual boundary regressions R1-R10 PASS")
+
+
 def test_cli_and_live_mcp_stdio() -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -308,5 +420,6 @@ def test_cli_and_live_mcp_stdio() -> None:
 if __name__ == "__main__":
     test_ffmpeg_seam_av_sync_and_offset()
     test_transactional_budget_cache_legacy_and_seam_gate()
+    test_residual_boundary_regressions()
     test_cli_and_live_mcp_stdio()
     print("\n🎉 All MotionLock v0.4 transactional & regression tests PASSED!")

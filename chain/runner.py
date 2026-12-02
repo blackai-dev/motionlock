@@ -20,6 +20,8 @@ Engineering guarantees:
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -27,7 +29,7 @@ import re
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .backends import GFlowBackend, MuseCDPBackend
 from .ffmpeg_utils import (
@@ -159,14 +161,38 @@ def _resolve_budget(manifest: dict[str, Any], n_acts: int) -> tuple[int, int]:
 
 
 def _load_ledger(ledger_path: Path) -> dict[str, Any]:
-    if ledger_path.exists():
+    """Load the budget ledger. FAIL CLOSED: an unreadable ledger must never silently reset spent budget to zero."""
+    if not ledger_path.exists():
+        return {"schema": "motionlock-budget-ledger-v1", "entries": []}
+    try:
+        data = json.loads(ledger_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise RuntimeError(
+            f"Budget ledger {ledger_path} is unreadable/corrupt ({exc}). Refusing to run because spent budget is unknown. "
+            "Restore it from backup or inspect it manually (delete only if you are sure nothing was charged)."
+        ) from exc
+    if not (isinstance(data, dict) and isinstance(data.get("entries"), list)):
+        raise RuntimeError(
+            f"Budget ledger {ledger_path} has an unexpected structure. Refusing to run; inspect or restore it manually."
+        )
+    return data
+
+
+@contextlib.contextmanager
+def _exclusive_run_lock(lock_path: Path) -> Iterator[None]:
+    """Single-writer lock per out_dir so two concurrent runs cannot both reserve the same remaining budget."""
+    with open(lock_path, "a+") as fh:
         try:
-            data = json.loads(ledger_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("entries"), list):
-                return data
-        except Exception:
-            pass
-    return {"schema": "motionlock-budget-ledger-v1", "entries": []}
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError(
+                f"Another MotionLock run is already using this out_dir ({lock_path.name} is locked). "
+                "Wait for it to finish; concurrent runs would double-spend the shared budget."
+            ) from exc
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 def _ledger_committed_total(ledger: dict[str, Any]) -> int:
@@ -196,6 +222,9 @@ def validate_manifest(
     final_name = str(manifest.get("output_filename") or f"{chain_name}_seamless.mp4")
     final_mp4 = _safe_child_path(out_root, final_name, "manifest.output_filename")
 
+    if manifest.get("initial_frame") and not Path(manifest["initial_frame"]).exists():
+        raise FileNotFoundError(f"manifest initial_frame not found: {manifest['initial_frame']}")
+
     model = str(manifest.get("model", "omni-1.2"))
     max_total, default_per_act = _resolve_budget(manifest, len(acts))
     seen_ids: set[str] = set()
@@ -220,7 +249,11 @@ def validate_manifest(
             raise ValueError(f"Act '{act_id}' is missing a non-empty 'prompt'.")
 
         dur_default = 6 if act_type == "anchor" else 8
-        dur = _validate_duration(bname, model, act_id, act_type, act.get("duration", dur_default), bool(act.get("end_frame")))
+        # gflow anchors WITHOUT whitebox_mp4 call extend_from_last_frame(duration=...) so they need the same limits
+        extend_like = act_type == "extend" or (bname == "gflow" and not act.get("whitebox_mp4"))
+        dur = _validate_duration(
+            bname, model, act_id, "extend" if extend_like else act_type, act.get("duration", dur_default), bool(act.get("end_frame"))
+        )
 
         refs = act.get("ref_images") or []
         for r in refs:
@@ -284,7 +317,35 @@ def run_story_chain(
     fail_on_seam_warning: bool | None = None,
     backend_override: Any = None,
 ) -> dict[str, Any]:
-    """Execute a MotionLock v0.4 story manifest end-to-end with transactional budget, atomic cache, and per-act seam gate."""
+    """Execute a MotionLock v0.4 story manifest end-to-end with transactional budget, atomic cache, and per-act seam gate.
+
+    A real run takes an exclusive per-out_dir lock and first executes a full no-spend preflight (same planner as
+    `dry_run=True`: legacy guard, cascade, worst-case budget) over ALL acts, so any foreseeable failure is raised
+    BEFORE the first backend call.
+    """
+    kwargs: dict[str, Any] = dict(
+        manifest=manifest, out_dir=out_dir, backend_name=backend_name, force=force,
+        adopt_legacy=adopt_legacy, fail_on_seam_warning=fail_on_seam_warning, backend_override=backend_override,
+    )
+    if dry_run:
+        return _run_story_chain_impl(dry_run=True, **kwargs)
+    out_root = Path(out_dir).resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+    with _exclusive_run_lock(out_root / ".motionlock.lock"):
+        _run_story_chain_impl(dry_run=True, **kwargs)  # preflight: raises before any paid call
+        return _run_story_chain_impl(dry_run=False, **kwargs)
+
+
+def _run_story_chain_impl(
+    manifest: dict[str, Any],
+    out_dir: str | Path,
+    backend_name: str | None,
+    force: bool,
+    dry_run: bool,
+    adopt_legacy: bool,
+    fail_on_seam_warning: bool | None,
+    backend_override: Any,
+) -> dict[str, Any]:
     out_root = Path(out_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
 
@@ -296,7 +357,11 @@ def run_story_chain(
     width = int(manifest.get("width", 1280))
     height = int(manifest.get("height", 720))
     seam_thresh = float(manifest.get("seam_dup_threshold_mae", 18.0))
-    halt_on_seam = bool(manifest.get("fail_on_seam_warning", False)) if fail_on_seam_warning is None else bool(fail_on_seam_warning)
+    # Seam gate defaults ON for paid gflow chains (halt before paying for the next act); explicit arg > manifest > default.
+    if fail_on_seam_warning is not None:
+        halt_on_seam = bool(fail_on_seam_warning)
+    else:
+        halt_on_seam = bool(manifest.get("fail_on_seam_warning", bname == "gflow"))
 
     ledger_path = _safe_child_path(out_root, "budget_ledger.json", "budget_ledger")
     ledger = _load_ledger(ledger_path)
@@ -324,7 +389,7 @@ def run_story_chain(
     segment_paths: list[str] = []
     act_reports: list[dict[str, Any]] = []
     prev_last_frame: str | None = manifest.get("initial_frame")
-    upstream_will_regen = False
+    prev_act_regenerated = False
 
     for idx, item in enumerate(validated_acts):
         act_id = item["id"]
@@ -350,12 +415,17 @@ def run_story_chain(
             except Exception:
                 cached_fp = None
 
+        # Only the IMMEDIATELY previous act matters: this act cascades iff it consumes that act's (regenerated) tail frame
+        cascaded = prev_act_regenerated and uses_prev_tail
+
         # Legacy safety guard: unfingerprinted MP4 present without .meta.json
         if has_existing_mp4 and cached_fp is None and not force:
             if adopt_legacy:
-                if not dry_run:
-                    _atomic_write_json(seg_meta_json, {"id": act_id, "fingerprint": fp, "adopted_legacy": True})
-                cached_fp = fp
+                if not cascaded:
+                    # Adopt ONLY when the clip will really be reused; a cascaded regen must not leave old MP4 + new meta
+                    if not dry_run:
+                        _atomic_write_json(seg_meta_json, {"id": act_id, "fingerprint": fp, "adopted_legacy": True})
+                    cached_fp = fp
             else:
                 raise RuntimeError(
                     f"Legacy unfingerprinted video detected at {seg_mp4} (no {seg_meta_json.name}). "
@@ -363,8 +433,6 @@ def run_story_chain(
                     "or --force to regenerate."
                 )
 
-        # If an upstream act is regenerating and this act depends on upstream's tail frame, cache MUST invalidate
-        cascaded = upstream_will_regen and uses_prev_tail
         can_reuse = (not force) and (not cascaded) and has_existing_mp4 and (cached_fp == fp)
 
         current_committed = sim_committed if dry_run else _ledger_committed_total(ledger)
@@ -388,8 +456,8 @@ def run_story_chain(
             record["cascaded_invalidation"] = cascaded
             record["status"] = "dry_run"
             record["input_last_frame"] = start_frame
+            prev_act_regenerated = not can_reuse
             if not can_reuse:
-                upstream_will_regen = True
                 if bname == "gflow":
                     if act_budget_cap <= 0:
                         raise ValueError(
@@ -402,9 +470,15 @@ def run_story_chain(
             continue
 
         if can_reuse:
+            prev_act_regenerated = False
             record["skipped"] = True
         else:
-            upstream_will_regen = True
+            prev_act_regenerated = True
+            # Local preconditions are checked BEFORE reserving credits so a missing file never burns budget
+            if act_type == "extend" and (not start_frame or not Path(start_frame).exists()):
+                raise FileNotFoundError(
+                    f"Extend act '{act_id}' needs previous last frame PNG, but not found: {start_frame}"
+                )
             ledger_entry: dict[str, Any] | None = None
             if bname == "gflow":
                 if act_budget_cap <= 0:
@@ -501,8 +575,9 @@ def run_story_chain(
         make_contact_sheet(seg_mp4, seg_sheet, cols=3, rows=2)
         extract_last_frame(seg_mp4, seg_last)
 
-        # Immediate per-act seam check BEFORE dispatching Act k+1
-        if idx > 0 and start_frame and Path(start_frame).exists():
+        # Immediate per-act seam check BEFORE dispatching Act k+1 (only for tail-continuation acts;
+        # a fresh whitebox/initial_frame scene is an intentional cut, not a seam)
+        if idx > 0 and uses_prev_tail and start_frame and Path(start_frame).exists():
             with tempfile.TemporaryDirectory() as td:
                 first_png = extract_first_frame(seg_mp4, Path(td) / "first.png")
                 seam_mae = measure_seam_mae(start_frame, first_png)

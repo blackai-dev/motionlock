@@ -128,7 +128,7 @@ TOOLS: list[dict[str, Any]] = [
                 "backend": {"type": "string", "enum": ["gflow", "muse"]},
                 "force": {"type": "boolean", "default": False},
                 "adopt_legacy": {"type": "boolean", "default": False},
-                "fail_on_seam_warning": {"type": "boolean", "default": False},
+                "fail_on_seam_warning": {"type": "boolean", "description": "Omit to defer to manifest.fail_on_seam_warning, else default ON for gflow (halt before paying for the next act)."},
                 "dry_run": {"type": "boolean", "default": False},
             },
             "required": ["manifest_path", "out_dir"],

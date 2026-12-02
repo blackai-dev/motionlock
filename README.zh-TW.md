@@ -32,10 +32,10 @@
   - `--backend gflow`：串接官方 `gflow` CLI（第 1 幕 `video edit` 吃白模 MP4 → 後續幕 `video i2v --initial-frame` / `--end-frame`），Linux 下自動包 `xvfb-run` 不跳前景搶焦點。
   - `--backend muse`：直連使用者自己已登入的 Chrome CDP 分頁（`https://muse.ai/`），**不用裝 Windows 限定 Electron App、零帳密儲存**。
 - **交易級安全與接縫驗證**：
-  - **持久化總預算帳本（`budget_ledger.json`）**：送出前預扣該幕上限，逾時／未知錯誤保留預扣額度，跨重試絕不超支 `max_total_credits`。
+  - **持久化總預算帳本（`budget_ledger.json`）**：送出前預扣該幕上限，逾時／未知錯誤保留預扣額度，跨重試絕不超支 `max_total_credits`；帳本損毀時**拒絕執行**（不會當成 0 重算），並以 out_dir 鎖防止併發重複扣額度。
   - **原子暫存寫入＋舊片保護**：先寫 `<act_id>.tmp.mp4` 經 `ffprobe` 驗過再 `os.replace` 替換原檔與 SHA-256 `<act_id>.meta.json`（含 `scene_geometry` 與 `hero_ref_png`）；遇到無指紋的舊版 MP4 預設停機防誤燒點數，需明傳 `--adopt-legacy` 或 `--force`。
-  - **全幕預檢＋連鎖 `dry-run`**：阻擋路徑穿越、起跑前驗證所有幕的類型／秒數／檔案，修改前幕時 `dry-run` 自動推算後續連鎖重算額度。
-  - **逐幕接縫門檻＋原音畫時間戳保留**：每幕跑完立刻算接縫 RGB MAE（可加 `--fail-on-seam-warning` 在下一幕送單前停機），剪接同時保留原始音畫起點時間差與等長微淡入淡出（5 幕實測 `av_drift = 0.000s`），並支援全域 `scene_geometry` 空間鎖與 `end_frame` 落地回鎖。
+  - **全幕預檢＋連鎖 `dry-run`**：阻擋路徑穿越、起跑前驗證所有幕的類型／秒數／檔案，修改前幕時 `dry-run` 自動推算後續連鎖重算額度；正式執行前會先對**所有幕**跑同一套零花費預檢（舊片保護、連鎖、最壞預算、`initial_frame`），第一次付費呼叫前就擋下。
+  - **逐幕接縫門檻＋原音畫時間戳保留**：每幕跑完立刻算接縫 RGB MAE（gflow 預設**開啟**停機門檻，可用 `--no-fail-on-seam-warning` 關閉；只檢查尾幀接續的幕，刻意換場的 whitebox／`initial_frame` 幕不算接縫），剪接同時保留原始音畫起點時間差與等長微淡入淡出（5 幕實測 `av_drift = 0.000s`），並支援全域 `scene_geometry` 空間鎖與 `end_frame` 落地回鎖。
 - **一包三吃**：
   1. **CLI**：`python3 -m chain.cli {probe,last-frame,sheet,stitch,run,mcp-config}`
   2. **零相依 Stdio MCP Server**：`python3 -m chain.mcp_server`（純 Python 3.10+ 標準庫 JSON-RPC 2.0，支援 Antigravity / Claude Code / Cursor）
