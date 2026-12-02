@@ -430,9 +430,8 @@ def _run_story_chain_impl(
 
         uses_prev_tail = (act_type == "extend") and not act.get("initial_frame")
         start_frame = act.get("initial_frame") or prev_last_frame
-        fp = compute_act_fingerprint(
-            manifest, act, bname, act_type, act.get("initial_frame") or prev_tail_for_fp
-        )
+        fp_tail = act.get("initial_frame") or prev_tail_for_fp
+        fp = compute_act_fingerprint(manifest, act, bname, act_type, fp_tail)
 
         has_existing_mp4 = seg_mp4.exists() and seg_mp4.stat().st_size > 1024
         cached_fp = None
@@ -472,7 +471,7 @@ def _run_story_chain_impl(
         migrate_legacy = False
         if (act_type == "anchor" and start_frame and not cascaded and not prev_act_regenerated
                 and cached_fp is not None and cached_fp != fp):
-            legacy_fp = compute_act_fingerprint(manifest, act, bname, act_type, start_frame, _legacy_anchor_tail=True)
+            legacy_fp = compute_act_fingerprint(manifest, act, bname, act_type, fp_tail, _legacy_anchor_tail=True)
             migrate_legacy = legacy_fp != fp and cached_fp == legacy_fp
 
         can_reuse = (not force) and (not cascaded) and has_existing_mp4 and (cached_fp == fp or migrate_legacy)

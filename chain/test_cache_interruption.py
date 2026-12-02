@@ -172,5 +172,25 @@ class PreflightTailTests(unittest.TestCase):
         self.assertEqual(predicted, actual)
 
 
+    def test_preflight_predicts_regeneration_of_legacy_anchor_when_saved_tail_is_stale(self) -> None:
+        anchor_b = {
+            "id": "b",
+            "type": "anchor",
+            "whitebox_mp4": self.manifest["acts"][0]["whitebox_mp4"],
+            "prompt": "C",
+        }
+        self.manifest["acts"] = [self.manifest["acts"][0], anchor_b]
+        runner.run_story_chain(self.manifest, self.out, backend_override=_MockGFlowBackend(["navy"]))
+        legacy_fp = runner.compute_act_fingerprint(
+            self.manifest, anchor_b, "gflow", "anchor", str(self.out / "a1_lastframe.png"), _legacy_anchor_tail=True
+        )
+        runner._atomic_write_json(self.out / "b.meta.json", {"id": "b", "fingerprint": legacy_fp})
+        _make_synthetic_clip(self.out / "a1.mp4", "red", with_audio=True)
+
+        predicted, actual, calls = self.preflight_vs_run("red")
+        self.assertEqual(calls, 1)
+        self.assertEqual(predicted, actual)
+
+
 if __name__ == "__main__":
     unittest.main()
