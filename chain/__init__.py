@@ -5,6 +5,7 @@ from .ffmpeg_utils import (
     extract_last_frame,
     make_contact_sheet,
     measure_seam_mae,
+    measure_video_seam_mae,
     probe_video,
     stitch_chain,
 )
@@ -14,6 +15,7 @@ __all__ = [
     "extract_first_frame",
     "extract_last_frame",
     "measure_seam_mae",
+    "measure_video_seam_mae",
     "make_contact_sheet",
     "stitch_chain",
 ]
