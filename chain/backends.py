@@ -21,6 +21,7 @@ import base64
 import platform
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Sequence
@@ -58,12 +59,19 @@ class GFlowBackend:
         if not gflow_bin:
             raise FileNotFoundError("`gflow` CLI not found on PATH. Install gflow-cli >= 0.111.0 first.")
         cmd = _wrap_xvfb([gflow_bin, *args], use_xvfb=self.use_xvfb)
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        # Stream live progress to stderr so long Flow renders never appear silent
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        lines: list[str] = []
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            lines.append(line)
+            sys.stderr.write(f"[gflow] {line}")
+            sys.stderr.flush()
+        proc.wait()
+        output = "".join(lines)
         if proc.returncode != 0:
-            raise RuntimeError(
-                f"gflow exited with code {proc.returncode}:\nSTDOUT: {proc.stdout[-800:]}\nSTDERR: {proc.stderr[-800:]}"
-            )
-        return proc.stdout
+            raise RuntimeError(f"gflow exited with code {proc.returncode}:\n{output[-1200:]}")
+        return output
 
     def render_anchor(
         self,
