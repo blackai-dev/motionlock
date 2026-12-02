@@ -4,7 +4,9 @@
 
 # MotionLock
 
-**Deterministic 2D/3D motion-anchoring & `>20–60s` local-FFmpeg tail-frame video chaining toolkit (CLI + Stdio MCP + Agent Skill) for Google Flow (`Omni 1.2`), Muse, and Grok — macOS / Linux / Windows, pure MIT.**
+**Deterministic 2D/3D motion-anchoring & `>20–60s` local-FFmpeg tail-frame video chaining toolkit (CLI + Stdio MCP + Agent Skill) for Google Flow (`Omni 1.2`), Muse, and Grok — macOS / Linux, pure MIT.**
+
+Supported platforms are macOS and Linux. Windows is not supported.
 
 [繁體中文說明](README.zh-TW.md) · [Prompt Templates](PROMPTS.md)
 
@@ -18,7 +20,7 @@
 
 <img src="assets/v04_dual_21s_chain.jpg" width="760" alt="Top: Google Flow Omni 1.2 21.25s Snow-Maple Ice Sword | Bottom: Muse 20.9s Volcanic Flame-Lightning">
 
-*v0.4: Anchor Act 1 (`0–5.3s`) with GVHMR + FootLock 3D white-model choreography → chain Act 2..N (`>21s`) via local FFmpeg tail-frame anchoring + seam-MAE verification on **Google Flow** or **Muse** — cross-platform MIT (`macOS / Linux / Windows`).*
+*v0.4: Anchor Act 1 (`0–5.3s`) with GVHMR + FootLock 3D white-model choreography → chain Act 2..N (`>21s`) via local FFmpeg tail-frame anchoring + seam-MAE verification on **Google Flow** or **Muse** — cross-platform MIT (`macOS / Linux`).*
 
 </div>
 
@@ -26,7 +28,7 @@
 
 ## v0.4: Cross-Platform Tail-Frame Chaining CLI + Stdio MCP + Skill (`>20–60s` Films)
 
-Plain text-based "extend video" prompts often drift in lighting (night → day) or character identity across segments. **MotionLock v0.4 (`chain/`)** pairs **v0.3 3D white-model anchoring** with deterministic **local `ffmpeg` tail-frame extraction, seam-MAE verification, and resumable multi-act orchestration** across **macOS, Linux, and Windows**:
+Plain text-based "extend video" prompts often drift in lighting (night → day) or character identity across segments. **MotionLock v0.4 (`chain/`)** pairs **v0.3 3D white-model anchoring** with deterministic **local `ffmpeg` tail-frame extraction, seam-MAE verification, and resumable multi-act orchestration** across **macOS and Linux**:
 
 - **Dual Backends**:
   - `--backend gflow` — Official `gflow` CLI (`video edit` for Act 1 3D white-model lock → `video i2v --initial-frame` / `--end-frame` for Act 2..N), automatically wrapped in `xvfb-run` on Linux so headed browsers never steal desktop focus.

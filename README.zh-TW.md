@@ -4,7 +4,9 @@
 
 # MotionLock（繁體中文）
 
-**結合 2D/3D 動作白模定錨與 `>20–60s` 本地 FFmpeg 真尾幀長片引擎（CLI + Stdio MCP + Agent Skill），跨平台通吃 Google Flow（`Omni 1.2`）、Muse 與 Grok——Mac / Linux / Windows 純 MIT 授權。**
+**結合 2D/3D 動作白模定錨與 `>20–60s` 本地 FFmpeg 真尾幀長片引擎（CLI + Stdio MCP + Agent Skill），跨平台通吃 Google Flow（`Omni 1.2`）、Muse 與 Grok——Mac / Linux 純 MIT 授權。**
+
+支援 macOS 和 Linux，不支援 Windows。
 
 [English README](README.md) · [提示詞範本 (PROMPTS.md)](PROMPTS.md)
 
@@ -18,7 +20,7 @@
 
 <img src="assets/v04_dual_21s_chain.jpg" width="760" alt="上：Google Flow Omni 1.2 21.25 秒暴雪血楓冰封千劍｜下：Muse 20.9 秒暗夜火山萬劍歸宗">
 
-*v0.4：先用 v0.3 GVHMR + FootLock 3D 白模把第 1 幕（`0–5.3s`）物理定錨，再用本地 `ffmpeg` 尾幀接續＋接縫 RGB MAE 檢驗與 Contact Sheet 驗片，在 **Google Flow** 與 **Muse** 上實測串出 `>21 秒` 連貫短片（Mac / Linux / Windows 純 MIT）。*
+*v0.4：先用 v0.3 GVHMR + FootLock 3D 白模把第 1 幕（`0–5.3s`）物理定錨，再用本地 `ffmpeg` 尾幀接續＋接縫 RGB MAE 檢驗與 Contact Sheet 驗片，在 **Google Flow** 與 **Muse** 上實測串出 `>21 秒` 連貫短片（Mac / Linux 純 MIT）。*
 
 </div>
 
@@ -26,7 +28,7 @@
 
 ## v0.4：跨平台本地 FFmpeg 真尾幀長片引擎（CLI + MCP + Skill，20–60s 連貫短片）
 
-直接用文字請 AI「續長影片」很容易在切點變天或主角換臉。**MotionLock v0.4（`chain/`）** 把可控的工程環節——「**v0.3 3D 白模起手定錨**」、「**本地 `ffmpeg` 尾幀抽取**」、「**接縫誤差檢驗**」與「**指紋斷點續跑**」——打包成跨 **macOS / Linux / Windows** 的 CLI 與 MCP 引擎：
+直接用文字請 AI「續長影片」很容易在切點變天或主角換臉。**MotionLock v0.4（`chain/`）** 把可控的工程環節——「**v0.3 3D 白模起手定錨**」、「**本地 `ffmpeg` 尾幀抽取**」、「**接縫誤差檢驗**」與「**指紋斷點續跑**」——打包成跨 **macOS / Linux** 的 CLI 與 MCP 引擎：
 
 - **雙後端通吃**：
   - `--backend gflow`：串接官方 `gflow` CLI（第 1 幕 `video edit` 吃白模 MP4 → 後續幕 `video i2v --initial-frame` / `--end-frame`），Linux 下自動包 `xvfb-run` 不跳前景搶焦點。

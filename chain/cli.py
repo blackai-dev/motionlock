@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-MotionLock v0.4 — Cross-Platform CLI (macOS / Linux / Windows, MIT)
+MotionLock v0.4 — Cross-Platform CLI (macOS / Linux, MIT)
 
 Examples:
   python3 -m chain.cli last-frame seg1.mp4 seg1_last.png

@@ -392,6 +392,103 @@ def test_residual_boundary_regressions() -> None:
         print("✅ Residual boundary regressions R1-R10 PASS")
 
 
+def test_independent_anchor_cache_and_dependency_preflight() -> None:
+    """Issue #2: independent whitebox anchors must not hash the previous tail; preflight must match execution."""
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        wb = tmp / "wb.mp4"
+        _make_synthetic_clip(wb, "navy", duration=1.0, with_audio=False)
+
+        def acts_def(a1_prompt="v1"):
+            return [
+                {"id": "a1", "type": "anchor", "whitebox_mp4": str(wb), "prompt": a1_prompt},
+                {"id": "a2", "type": "anchor", "whitebox_mp4": str(wb), "prompt": "independent"},
+                {"id": "a3", "type": "extend", "prompt": "follow a2"},
+            ]
+
+        # fingerprint unit: anchor ignores the previous tail, extend still hashes it
+        t1, t2 = tmp / "t1.png", tmp / "t2.png"
+        t1.write_bytes(b"TAIL_ONE")
+        t2.write_bytes(b"TAIL_TWO")
+        a = {"type": "anchor", "whitebox_mp4": str(wb), "prompt": "p"}
+        e = {"type": "extend", "prompt": "p"}
+        assert compute_act_fingerprint({}, a, "gflow", "anchor", str(t1)) == compute_act_fingerprint({}, a, "gflow", "anchor", str(t2))
+        assert compute_act_fingerprint({}, e, "gflow", "extend", str(t1)) != compute_act_fingerprint({}, e, "gflow", "extend", str(t2))
+
+        # I1: issue repro -- tight budget; a1 changes; execution must reuse a2 + a3 and make exactly one call
+        d = tmp / "i1"
+        m = {"name": "i1", "backend": "gflow", "max_total_credits": 400, "max_credits_per_act": 100,
+             "width": 320, "height": 180, "acts": acts_def()}
+        run_story_chain(m, d, fail_on_seam_warning=False, backend_override=_MockGFlowBackend(["navy"]))
+        m["acts"] = acts_def("v2")
+        plan = run_story_chain(m, d, dry_run=True)
+        assert [x["would_skip_cached"] for x in plan["acts"]] == [False, True, True]
+        mk = _MockGFlowBackend(["red"])
+        res = run_story_chain(m, d, fail_on_seam_warning=False, backend_override=mk)
+        assert len(mk.calls) == 1, mk.calls
+        assert [x["skipped"] for x in res["acts"]] == [False, True, True]
+        assert "input_last_frame" not in res["acts"][0] and "input_last_frame" not in res["acts"][1]
+
+        # I2: legacy cache (fingerprint that included the tail) migrates only when every old input is unchanged
+        d = tmp / "i2"
+        m = {"name": "i2", "backend": "gflow", "max_total_credits": 1200, "max_credits_per_act": 100,
+             "acts": acts_def()}
+        run_story_chain(m, d, fail_on_seam_warning=False, backend_override=_MockGFlowBackend(["navy"]))
+        a1_tail = str(d / "a1_lastframe.png")
+        legacy = compute_act_fingerprint(m, m["acts"][1], "gflow", "anchor", a1_tail, _legacy_anchor_tail=True)
+        meta_p = d / "a2.meta.json"
+        meta = json.loads(meta_p.read_text())
+        assert meta["fingerprint"] != legacy
+        meta["fingerprint"] = legacy
+        meta_p.write_text(json.dumps(meta))
+        plan = run_story_chain(m, d, dry_run=True)
+        assert plan["acts"][1]["would_skip_cached"] is True
+        assert json.loads(meta_p.read_text())["fingerprint"] == legacy  # dry-run never writes the migration
+        mk = _MockGFlowBackend(["navy"])
+        run_story_chain(m, d, fail_on_seam_warning=False, backend_override=mk)
+        assert len(mk.calls) == 0
+        assert json.loads(meta_p.read_text())["fingerprint"] != legacy  # real run migrated it
+        # a changed independent input still invalidates (a2 prompt) and its dependent tail (a3)
+        m["acts"][1]["prompt"] = "independent v2"
+        plan = run_story_chain(m, d, dry_run=True)
+        assert [x["would_skip_cached"] for x in plan["acts"]] == [True, False, False]
+
+        # I3: stale legacy cache must NOT migrate when the old tail changed (a1 regenerated)
+        d = tmp / "i3"
+        m = {"name": "i3", "backend": "gflow", "max_total_credits": 1200, "max_credits_per_act": 100,
+             "acts": acts_def()}
+        run_story_chain(m, d, fail_on_seam_warning=False, backend_override=_MockGFlowBackend(["navy"]))
+        legacy = compute_act_fingerprint(m, m["acts"][1], "gflow", "anchor", str(d / "a1_lastframe.png"), _legacy_anchor_tail=True)
+        meta = json.loads((d / "a2.meta.json").read_text())
+        meta["fingerprint"] = legacy
+        (d / "a2.meta.json").write_text(json.dumps(meta))
+        m["acts"] = acts_def("v2")
+        plan = run_story_chain(m, d, dry_run=True)
+        assert [x["would_skip_cached"] for x in plan["acts"]] == [False, False, False]
+
+        # I4: an act whose ref_image is an upstream act's tail frame is dependent; preflight must count it
+        d = tmp / "i4"
+        d.mkdir()
+        extract_last_frame(wb, d / "a1_lastframe.png")
+        acts = [
+            {"id": "a1", "type": "anchor", "whitebox_mp4": str(wb), "prompt": "v1"},
+            {"id": "a2", "type": "anchor", "whitebox_mp4": str(wb), "prompt": "uses a1 tail as ref",
+             "ref_images": [str(d / "a1_lastframe.png")]},
+        ]
+        m = {"name": "i4", "backend": "gflow", "max_total_credits": 300, "max_credits_per_act": 100, "acts": acts}
+        run_story_chain(m, d, fail_on_seam_warning=False, backend_override=_MockGFlowBackend(["navy"]))
+        acts[0]["prompt"] = "v2"
+        # only 100 credits remain: regenerating a1 AND the dependent a2 needs 200 -> preflight rejects BEFORE any call
+        mk = _MockGFlowBackend(["red"])
+        _raises(ValueError, lambda: run_story_chain(m, d, fail_on_seam_warning=False, backend_override=mk), "exhausted")
+        assert len(mk.calls) == 0
+        plan_m = {**m, "max_total_credits": 800}
+        plan = run_story_chain(plan_m, d, dry_run=True)
+        assert [x["would_skip_cached"] for x in plan["acts"]] == [False, False]
+        assert plan["acts"][1]["cascaded_invalidation"] is True
+        print("✅ Issue #2 independent-anchor cache + legacy migration + dependency-aware preflight PASS")
+
+
 def test_cli_and_live_mcp_stdio() -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -421,5 +518,6 @@ if __name__ == "__main__":
     test_ffmpeg_seam_av_sync_and_offset()
     test_transactional_budget_cache_legacy_and_seam_gate()
     test_residual_boundary_regressions()
+    test_independent_anchor_cache_and_dependency_preflight()
     test_cli_and_live_mcp_stdio()
     print("\n🎉 All MotionLock v0.4 transactional & regression tests PASSED!")

@@ -89,9 +89,17 @@ def compute_act_fingerprint(
     bname: str,
     act_type: str,
     input_last_frame: str | None,
+    _legacy_anchor_tail: bool = False,
 ) -> str:
-    """Compute deterministic SHA-256 fingerprint of an act's full inputs, refs, and parameters."""
+    """Compute deterministic SHA-256 fingerprint of an act's full inputs, refs, and parameters.
+
+    `input_last_frame` (the previous act's tail) is hashed ONLY for acts that consume it, i.e. extends. An anchor
+    renders from its own whitebox/storyboard/initial_frame, so its cache must not depend on the previous act.
+    `_legacy_anchor_tail=True` reproduces the pre-fix hash (tail always included) and exists only to recognise
+    old cache metadata for migration.
+    """
     refs = act.get("ref_images") or []
+    consumed_tail = input_last_frame if (act_type == "extend" or _legacy_anchor_tail) else None
     payload = {
         "schema": "motionlock-v0.4-fp2",
         "backend": bname,
@@ -105,12 +113,19 @@ def compute_act_fingerprint(
         "whitebox_sha256": _file_sha256(act.get("whitebox_mp4")),
         "storyboard_sha256": _file_sha256(act.get("storyboard_png")),
         "hero_ref_sha256": _file_sha256(act.get("hero_ref_png")),
-        "initial_frame_sha256": _file_sha256(act.get("initial_frame") or input_last_frame),
+        "initial_frame_sha256": _file_sha256(act.get("initial_frame") or consumed_tail),
         "end_frame_sha256": _file_sha256(act.get("end_frame")),
         "ref_sha256s": [_file_sha256(r) for r in refs],
     }
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+def _consumed_input_paths(act: dict[str, Any]) -> list[Path]:
+    """Every local file an act reads. Used to detect inputs that an upstream act is about to overwrite."""
+    keys = ("whitebox_mp4", "storyboard_png", "hero_ref_png", "initial_frame", "end_frame")
+    raw = [act.get(k) for k in keys] + list(act.get("ref_images") or [])
+    return [Path(r).resolve() for r in raw if r]
 
 
 def _validate_duration(bname: str, model: str, act_id: str, act_type: str, duration: Any, has_end_frame: bool) -> int:
@@ -390,6 +405,8 @@ def _run_story_chain_impl(
     act_reports: list[dict[str, Any]] = []
     prev_last_frame: str | None = manifest.get("initial_frame")
     prev_act_regenerated = False
+    # Outputs (mp4 / sheet / last frame) of acts scheduled to regenerate; a later act that reads one of them is stale
+    regenerating_outputs: set[Path] = set()
 
     for idx, item in enumerate(validated_acts):
         act_id = item["id"]
@@ -409,14 +426,20 @@ def _run_story_chain_impl(
 
         has_existing_mp4 = seg_mp4.exists() and seg_mp4.stat().st_size > 1024
         cached_fp = None
+        cached_meta: dict[str, Any] = {}
         if seg_meta_json.exists():
             try:
-                cached_fp = json.loads(seg_meta_json.read_text(encoding="utf-8")).get("fingerprint")
+                loaded = json.loads(seg_meta_json.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cached_meta = loaded
+                    cached_fp = loaded.get("fingerprint")
             except Exception:
                 cached_fp = None
 
-        # Only the IMMEDIATELY previous act matters: this act cascades iff it consumes that act's (regenerated) tail frame
-        cascaded = prev_act_regenerated and uses_prev_tail
+        # This act is stale if it consumes the previous act's regenerated tail frame, OR reads any file (e.g. a
+        # ref_image pointing at a1_lastframe.png) that an upstream act scheduled to regenerate is about to overwrite.
+        reads_regenerating_output = any(pth in regenerating_outputs for pth in _consumed_input_paths(act))
+        cascaded = (prev_act_regenerated and uses_prev_tail) or reads_regenerating_output
 
         # Legacy safety guard: unfingerprinted MP4 present without .meta.json
         if has_existing_mp4 and cached_fp is None and not force:
@@ -433,7 +456,19 @@ def _run_story_chain_impl(
                     "or --force to regenerate."
                 )
 
-        can_reuse = (not force) and (not cascaded) and has_existing_mp4 and (cached_fp == fp)
+        # Migration of caches written before independent anchors stopped hashing the previous tail: accept the old
+        # fingerprint only if EVERY old input (tail included) is still byte-identical right now, so reuse is provably
+        # safe, and only when nothing upstream is regenerating (then the tail would differ between preflight and run).
+        migrate_legacy = False
+        if (act_type == "anchor" and start_frame and not cascaded and not prev_act_regenerated
+                and cached_fp is not None and cached_fp != fp):
+            legacy_fp = compute_act_fingerprint(manifest, act, bname, act_type, start_frame, _legacy_anchor_tail=True)
+            migrate_legacy = legacy_fp != fp and cached_fp == legacy_fp
+
+        can_reuse = (not force) and (not cascaded) and has_existing_mp4 and (cached_fp == fp or migrate_legacy)
+        migrate_legacy = migrate_legacy and can_reuse
+        if not can_reuse:
+            regenerating_outputs.update({seg_mp4.resolve(), seg_last.resolve(), seg_sheet.resolve()})
 
         current_committed = sim_committed if dry_run else _ledger_committed_total(ledger)
         remaining_budget = max(0, max_total_credits - current_committed)
@@ -455,7 +490,9 @@ def _run_story_chain_impl(
             record["would_skip_cached"] = can_reuse
             record["cascaded_invalidation"] = cascaded
             record["status"] = "dry_run"
-            record["input_last_frame"] = start_frame
+            if act_type == "extend":
+                record["input_last_frame"] = start_frame
+            record["migrates_legacy_fingerprint"] = migrate_legacy
             prev_act_regenerated = not can_reuse
             if not can_reuse:
                 if bname == "gflow":
@@ -472,6 +509,12 @@ def _run_story_chain_impl(
         if can_reuse:
             prev_act_regenerated = False
             record["skipped"] = True
+            if migrate_legacy:
+                _atomic_write_json(
+                    seg_meta_json,
+                    {**cached_meta, "id": act_id, "fingerprint": fp, "migrated_legacy_fingerprint": True},
+                )
+                record["migrated_legacy_fingerprint"] = True
         else:
             prev_act_regenerated = True
             # Local preconditions are checked BEFORE reserving credits so a missing file never burns budget
