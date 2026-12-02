@@ -9,6 +9,7 @@
 [繁體中文說明](README.zh-TW.md) · [Prompt Templates](PROMPTS.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-16a34a?style=flat-square)](LICENSE)
+[![v0.3 GVHMR + FootLock](https://img.shields.io/badge/v0.3-GVHMR_+_FootLock-059669?style=flat-square)](#v03-world-grounded-gvhmr--foot-contact-lock-mac--linux--free-colab)
 [![v0.2 3D SMPL](https://img.shields.io/badge/v0.2-3D_SMPL_+_Blender_360°-dc2626?style=flat-square)](#v02-real-video--3d-smpl--360-fpv-orbit)
 [![Google Flow](https://img.shields.io/badge/Google_Flow-Omni_1.2-2563eb?style=flat-square)](#flow-omni-vs-grok-fast-benchmark)
 [![Grok 720p](https://img.shields.io/badge/Grok_720p-Free_Tier-111827?style=flat-square)](#flow-omni-vs-grok-fast-benchmark)
@@ -17,9 +18,47 @@
 
 <img src="assets/ep11_cover_5x2.jpg" width="760" alt="Left: Blender 3D SMPL White-Model | Center: World A Morning Bamboo Forest | Right: World B Moonlit Rain Courtyard">
 
-*v0.2: One single static-camera martial-arts video → 3D SMPL extraction → Blender Cycles 360° FPV orbit → two completely different worlds (`15 credits` each on Google Flow Omni 1.2 Flash) locked to the exact same sword pose.*
+*v0.2–v0.3: Static-camera martial-arts video → World-grounded 3D SMPL extraction (`GVHMR` + Foot-Contact Lock) → Blender Cycles 360° FPV orbit → multi-world reskinning on Google Flow Omni 1.2 Flash.*
 
 </div>
+
+---
+
+## v0.3: World-Grounded GVHMR + Foot-Contact Lock (Mac / Linux / Free Colab)
+
+Single-frame camera-space mocap (like NLF in v0.2) suffers from foot-sliding, flattened jumps, and wrist-angle drift on fast turns. **MotionLock v0.3** upgrades the extraction layer with a **100% pure-MIT** bridge to [zju3dv/GVHMR](https://github.com/zju3dv/GVHMR) (SIGGRAPH Asia 2024) on free Google Colab GPU (no Windows required, no compiling `pytorch3d` from source) plus automatic ground-plane leveling and jump-preserving foot-contact locking:
+
+<div align="center">
+<img src="assets/ep12_nlf_vs_gvhmr.jpg" width="760" alt="Top: NLF vs GVHMR+FootLock White-Model | Bottom: Same Flow Omni 1.2 Flash Bamboo Output">
+</div>
+
+### Apples-to-Apples Benchmark (Same 5s Martial-Arts Clip + Same Flow Prompt & Ref)
+
+| Metric | v0.2 NLF (Old) | v0.3 GVHMR + FootLock (New) | Improvement |
+|---|---|---|---|
+| Stance-foot horizontal slide (median) | `0.804 m/s` | `0.366 m/s` | **-54.5%** |
+| Pelvis acceleration jitter (mean / p95) | `13.59 / 33.75 m/s²` | `4.75 / 10.31 m/s²` | **-65.0% / -69.5%** |
+| Full-body 24-joint temporal jitter | `22.06 m/s²` | `14.49 m/s²` | **-34.3%** |
+| True foot-lift / jump height | `0.000 m` (flattened) | `0.108 m` (preserved) | Auto-leveled `4.33°` floor tilt |
+| Sword & final bow-stance alignment | Clips head mid-spin; lunge collapses | Zero clipping; sharp low bow-stance | Clean Omni 1.2 Flash transfer |
+
+### New v0.3 Modules (`smpl_3d/`, 100% Pure-NumPy / MIT)
+- `smpl_3d/colab_extract_gvhmr.py` — Runs GVHMR on Colab T4/L4 with a pure-PyTorch `pytorch3d.transforms` shim (zero C++ build) and outputs Blender-ready `smpl_motion_gvhmr.npz`.
+- `smpl_3d/import_rgbmocap_gvhmr.py` — Converts GVHMR (`hmr4d_results.pt`), FlowHMR, or RGB MoCap SMPL/SMPL-X exports (`63` or `69` pose dims) straight into MotionLock's Blender Z-up contract (`--coord gvhmr`).
+- `smpl_3d/foot_contact_lock.py` — Automatic IRLS ground-plane tilt leveling + stance-foot XY lock that preserves true airborne jumps.
+
+### Setup Note (Body Models — Not Redistributed)
+Per official license terms, this repo does **not** bundle `SMPL-X` or `SMPL` model files:
+1. Register & download `SMPLX_NEUTRAL.npz` directly from [smpl-x.is.tue.mpg.de](https://smpl-x.is.tue.mpg.de/) (GVHMR is trained on `NEUTRAL`).
+2. Upload your clip (`/content/input_clip.mp4`) and `SMPLX_NEUTRAL.npz` (`/content/SMPLX_NEUTRAL.npz`, or 25MB `smplx.part.*` chunks for Colab CLI) and run:
+   ```bash
+   INPUT_VIDEO=/content/input_clip.mp4 SMPLX_NEUTRAL=/content/SMPLX_NEUTRAL.npz \
+     OUT_NPZ=/content/smpl_motion_gvhmr.npz python3 smpl_3d/colab_extract_gvhmr.py
+   ```
+3. Or apply foot-contact lock standalone to any existing MotionLock `.npz`:
+   ```bash
+   python3 smpl_3d/foot_contact_lock.py input.npz output_locked.npz --fps 24
+   ```
 
 ---
 

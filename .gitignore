@@ -3,3 +3,12 @@ __pycache__/
 out/
 *.mp4
 .DS_Store
+
+# Never commit SMPL / SMPL-X body models or pretrained weights
+*.pkl
+*.npz
+*.pt
+*.pth
+*.ckpt
+*.zip
+smplx.part.*

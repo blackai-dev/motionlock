@@ -9,6 +9,7 @@
 [English README](README.md) · [提示詞範本 (PROMPTS.md)](PROMPTS.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-16a34a?style=flat-square)](LICENSE)
+[![v0.3 GVHMR + FootLock](https://img.shields.io/badge/v0.3-GVHMR_+_FootLock-059669?style=flat-square)](#v03世界座標-gvhmr--地面校正--腳部鎖定mac--linux--免費-colab)
 [![v0.2 3D SMPL](https://img.shields.io/badge/v0.2-3D_SMPL_+_Blender_360°-dc2626?style=flat-square)](#v02固定機位實拍--3d-smpl-白模--360-繞鏡)
 [![Google Flow](https://img.shields.io/badge/Google_Flow-Omni_1.2-2563eb?style=flat-square)](#flow-omni-vs-免費-grok-實測對照)
 [![Grok 720p](https://img.shields.io/badge/Grok_720p-Free_Tier-111827?style=flat-square)](#flow-omni-vs-免費-grok-實測對照)
@@ -17,9 +18,47 @@
 
 <img src="assets/ep11_cover_5x2.jpg" width="760" alt="左：Blender 3D SMPL 白模｜中：世界 A 晨霧竹林｜右：世界 B 月夜煙雨古寺">
 
-*v0.2：一支最普通的固定機位實拍武術片 → 免費 Colab 抽 3D SMPL 骨架 → Blender Cycles 重架 360° 低仰拍繞鏡 → 零重拍一次生出「晨霧竹林」與「月夜煙雨古寺」雙世界成片（Google Flow Omni 各花 15 點）。*
+*v0.2–v0.3：固定機位實拍武術片 → 世界座標 3D 骨架抽取（`GVHMR` + 腳部鎖定）→ Blender Cycles 360° 低仰拍繞鏡 → Google Flow Omni 1.2 Flash 多世界重繪。*
 
 </div>
+
+---
+
+## v0.3：世界座標 GVHMR + 地面校正 + 腳部鎖定（Mac / Linux / 免費 Colab）
+
+v0.2 的單幀相機空間模型（NLF）在快速轉身時容易腳底滑步、跳躍被壓扁貼地、手腕角度飄移。**MotionLock v0.3** 以 **100% 純 NumPy / MIT 程式碼** 串接 [zju3dv/GVHMR](https://github.com/zju3dv/GVHMR)（SIGGRAPH Asia 2024），不用綁 Windows、也不用從原始碼編譯 `pytorch3d`，直接在免費 Colab GPU 上跑完世界座標動捕＋地面俯角拉平＋保跳躍腳部鎖定：
+
+<div align="center">
+<img src="assets/ep12_nlf_vs_gvhmr.jpg" width="760" alt="上排：NLF vs GVHMR+FootLock 白模｜下排：同組 Flow Omni 1.2 Flash 竹林成片">
+</div>
+
+### 同段五秒實拍武術片實測對照（同白模運鏡、同參考圖、同 Flow Prompt）
+
+| 指標 | v0.2 NLF（舊版） | v0.3 GVHMR + FootLock（新版） | 改善 |
+|---|---|---|---|
+| 支撐腳橫向滑步（中位數） | `0.804 m/s` | `0.366 m/s` | **-54.5%** |
+| 骨盆加速度抖動（mean / p95） | `13.59 / 33.75 m/s²` | `4.75 / 10.31 m/s²` | **-65.0% / -69.5%** |
+| 全身 24 關節時序抖動 | `22.06 m/s²` | `14.49 m/s²` | **-34.3%** |
+| 真實抬腳／起跳高度 | `0.000 m`（逐幀壓扁） | `0.108 m`（保留真實離地） | 自動校正 `4.33°` 鏡頭俯角地板 |
+| 劍路與收尾大弓步貼合 | 中段劍刃穿頭、收尾歪成馬步 | 零穿頭穿胸、低身弓步俐落定格 | 直接反映在 Flow 成片 |
+
+### 新增模組（`smpl_3d/`，純 MIT）
+- `smpl_3d/colab_extract_gvhmr.py` — 免費 Colab T4/L4 一鍵跑 GVHMR（內建純 PyTorch `pytorch3d.transforms` shim，免編譯），直接輸出 Blender 專用 `smpl_motion_gvhmr.npz`。
+- `smpl_3d/import_rgbmocap_gvhmr.py` — 將 GVHMR（`hmr4d_results.pt`）、FlowHMR 或 RGB MoCap 匯出的 `63/69` 維 SMPL/SMPL-X 姿勢直轉 MotionLock Blender Z-up 格式（`--coord gvhmr`）。
+- `smpl_3d/foot_contact_lock.py` — 自動 IRLS 地面俯角校正＋支撐腳 XY 鎖定（同時保留真實騰空跳躍）。
+
+### 模型檔案說明（本專案不附帶 SMPL-X 權重）
+依官方授權規範，本 Repo **不含**任何 `SMPL-X` 或 `SMPL` 模型檔：
+1. 請至官方網站 [smpl-x.is.tue.mpg.de](https://smpl-x.is.tue.mpg.de/) 免費註冊並下載 `SMPLX_NEUTRAL.npz`（GVHMR 訓練基準為中性模型 `NEUTRAL`）。
+2. 將你的影片（`/content/input_clip.mp4`）與 `SMPLX_NEUTRAL.npz`（`/content/SMPLX_NEUTRAL.npz`，若用 Colab CLI 可切 25MB `smplx.part.*` 自動合併）上傳後執行：
+   ```bash
+   INPUT_VIDEO=/content/input_clip.mp4 SMPLX_NEUTRAL=/content/SMPLX_NEUTRAL.npz \
+     OUT_NPZ=/content/smpl_motion_gvhmr.npz python3 smpl_3d/colab_extract_gvhmr.py
+   ```
+3. 也可單獨對既有 MotionLock `.npz` 套用腳部鎖定：
+   ```bash
+   python3 smpl_3d/foot_contact_lock.py input.npz output_locked.npz --fps 24
+   ```
 
 ---
 
