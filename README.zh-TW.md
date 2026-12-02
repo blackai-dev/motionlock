@@ -9,18 +9,46 @@
 [English README](README.md) · [提示詞範本 (PROMPTS.md)](PROMPTS.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-16a34a?style=flat-square)](LICENSE)
+[![v0.4 21s+ 尾幀長片 + MCP](https://img.shields.io/badge/v0.4-21s+_尾幀長片_+_MCP-7c3aed?style=flat-square)](#v04跨平台本地-ffmpeg-真尾幀長片引擎cli--mcp--skill2060s-無縫短片)
 [![v0.3 GVHMR + FootLock](https://img.shields.io/badge/v0.3-GVHMR_+_FootLock-059669?style=flat-square)](#v03世界座標-gvhmr--地面校正--腳部鎖定mac--linux--免費-colab)
 [![v0.2 3D SMPL](https://img.shields.io/badge/v0.2-3D_SMPL_+_Blender_360°-dc2626?style=flat-square)](#v02固定機位實拍--3d-smpl-白模--360-繞鏡)
 [![Google Flow](https://img.shields.io/badge/Google_Flow-Omni_1.2-2563eb?style=flat-square)](#flow-omni-vs-免費-grok-實測對照)
-[![Grok 720p](https://img.shields.io/badge/Grok_720p-Free_Tier-111827?style=flat-square)](#flow-omni-vs-免費-grok-實測對照)
 
 <br>
 
-<img src="assets/ep11_cover_5x2.jpg" width="760" alt="左：Blender 3D SMPL 白模｜中：世界 A 晨霧竹林｜右：世界 B 月夜煙雨古寺">
+<img src="assets/v04_dual_21s_chain.jpg" width="760" alt="上：Google Flow Omni 1.2 21.25 秒暴雪血楓冰封千劍｜下：Muse 20.9 秒暗夜火山萬劍歸宗">
 
-*v0.2–v0.3：固定機位實拍武術片 → 世界座標 3D 骨架抽取（`GVHMR` + 腳部鎖定）→ Blender Cycles 360° 低仰拍繞鏡 → Google Flow Omni 1.2 Flash 多世界重繪。*
+*v0.4：先用 v0.3 GVHMR + FootLock 3D 白模把第 1 幕（`0–5.3s`）物理定錨，再用本地 `ffmpeg` 像素級真尾幀接續第 2～N 幕，在 **Google Flow** 與 **Muse** 上都實測跑出 `>21 秒` 零臉部漂移、零天色跳變的無縫短片（Mac / Linux / Windows 純 MIT）。*
 
 </div>
+
+---
+
+## v0.4：跨平台本地 FFmpeg 真尾幀長片引擎（CLI + MCP + Skill，20–60s 無縫短片）
+
+直接用文字請 AI「續長影片」很容易在切點變天或主角換臉。**MotionLock v0.4（`chain/`）** 把「**v0.3 3D 白模起手定錨**」結合「**本地 `ffmpeg` 精準抽最後 1 幀當下一段 `first_frame`（I2V）**」，跨 **macOS / Linux / Windows** 通吃：
+
+- **雙後端通吃**：
+  - `--backend gflow`：串接官方 `gflow` CLI（第 1 幕 `video edit` 吃白模 MP4 → 後續幕 `video i2v --initial-frame`），Linux 下自動包 `xvfb-run` 不跳前景搶焦點。
+  - `--backend muse`：直連使用者自己已登入的 Chrome CDP 分頁（`https://muse.ai/`），**不用裝 Windows 限定 Electron App、零帳密儲存**。
+- **零漂移工程細節**：本地 `ffmpeg` 精準反轉尾段抽真尾幀（解決 Flow MP4 音軌長於視訊的坑）、每幕自動產 3×2 Contact Sheet 驗片、支援斷點續跑（哪幕歪了只重抽那幕）、本地去重幀 `trim=start_frame=1`＋`acrossfade` 音軌交疊＋`-16 LUFS` 響度拉齊。
+- **一包三吃**：
+  1. **CLI**：`python3 -m chain.cli {probe,last-frame,sheet,stitch,run,mcp-config}`
+  2. **零相依 Stdio MCP Server**：`python3 -m chain.mcp_server`（純 Python 3.10+ 標準庫 JSON-RPC 2.0，支援 Antigravity / Claude Code / Cursor）
+  3. **Agent Skill**：[skills/motionlock-chain/SKILL.md](skills/motionlock-chain/SKILL.md)
+
+### 快速上手（v0.4）
+
+```bash
+# 直接照劇本 manifest.json 跑完 3 幕 >21 秒（支援 --dry-run 與自動斷點續跑）
+python3 -m chain.cli run --manifest story.json --backend gflow --out-dir out/story
+
+# 印出可直接貼進 Claude Code / Cursor / Antigravity 的 MCP 設定 JSON
+python3 -m chain.cli mcp-config
+
+# 跑完整單元測試＋真實 stdio MCP 協定測試
+python3 chain/test_chain_v04.py
+```
 
 ---
 

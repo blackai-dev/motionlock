@@ -9,18 +9,46 @@
 [繁體中文說明](README.zh-TW.md) · [Prompt Templates](PROMPTS.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-16a34a?style=flat-square)](LICENSE)
+[![v0.4 21s+ Chain + MCP](https://img.shields.io/badge/v0.4-21s+_Tail--Frame_Chain_+_MCP-7c3aed?style=flat-square)](#v04-cross-platform-tail-frame-chaining-cli--stdio-mcp--skill-2060s-films)
 [![v0.3 GVHMR + FootLock](https://img.shields.io/badge/v0.3-GVHMR_+_FootLock-059669?style=flat-square)](#v03-world-grounded-gvhmr--foot-contact-lock-mac--linux--free-colab)
 [![v0.2 3D SMPL](https://img.shields.io/badge/v0.2-3D_SMPL_+_Blender_360°-dc2626?style=flat-square)](#v02-real-video--3d-smpl--360-fpv-orbit)
 [![Google Flow](https://img.shields.io/badge/Google_Flow-Omni_1.2-2563eb?style=flat-square)](#flow-omni-vs-grok-fast-benchmark)
-[![Grok 720p](https://img.shields.io/badge/Grok_720p-Free_Tier-111827?style=flat-square)](#flow-omni-vs-grok-fast-benchmark)
 
 <br>
 
-<img src="assets/ep11_cover_5x2.jpg" width="760" alt="Left: Blender 3D SMPL White-Model | Center: World A Morning Bamboo Forest | Right: World B Moonlit Rain Courtyard">
+<img src="assets/v04_dual_21s_chain.jpg" width="760" alt="Top: Google Flow Omni 1.2 21.25s Snow-Maple Ice Sword | Bottom: Muse 20.9s Volcanic Flame-Lightning">
 
-*v0.2–v0.3: Static-camera martial-arts video → World-grounded 3D SMPL extraction (`GVHMR` + Foot-Contact Lock) → Blender Cycles 360° FPV orbit → multi-world reskinning on Google Flow Omni 1.2 Flash.*
+*v0.4: Anchor Act 1 (`0–5.3s`) with GVHMR + FootLock 3D white-model choreography → chain Act 2..N (`>21s`) via local FFmpeg pixel-exact tail-frame locking on **Google Flow** or **Muse** — zero face/lighting drift, cross-platform MIT (`macOS / Linux / Windows`).*
 
 </div>
+
+---
+
+## v0.4: Cross-Platform Tail-Frame Chaining CLI + Stdio MCP + Skill (`>20–60s` Films)
+
+Plain text-based "extend video" prompts often drift in lighting (night → day) or character identity across segments. **MotionLock v0.4 (`chain/`)** pairs **v0.3 3D white-model anchoring** with deterministic **local `ffmpeg` pixel-exact tail-frame I2V chaining** across **macOS, Linux, and Windows**:
+
+- **Dual Backends**:
+  - `--backend gflow` — Official `gflow` CLI (`video edit` for Act 1 3D white-model lock → `video i2v --initial-frame` for Act 2..N), automatically wrapped in `xvfb-run` on Linux so headed browsers never steal desktop focus.
+  - `--backend muse` — Connects cleanly to the user's own already-signed-in `https://muse.ai/` Chrome CDP tab (no Windows-only Electron app required, zero credentials stored).
+- **Zero-Drift Pipeline**: Local `ffmpeg` extracts the true final video frame (handles Google Flow's audio-longer-than-video container padding cleanly), generates per-act 3×2 QA contact sheets, checkpoints/resumes completed acts, drops duplicate join frames (`trim=start_frame=1`), crossfades audio (`acrossfade`), and normalizes loudness to `-16 LUFS`.
+- **Three Entrypoints**:
+  1. **CLI**: `python3 -m chain.cli {probe,last-frame,sheet,stitch,run,mcp-config}`
+  2. **Zero-Dep Stdio MCP Server**: `python3 -m chain.mcp_server` (pure Python 3.10+ stdlib JSON-RPC 2.0, works in Antigravity / Claude Code / Cursor)
+  3. **Agent Skill**: [skills/motionlock-chain/SKILL.md](skills/motionlock-chain/SKILL.md)
+
+### Quick Start (v0.4)
+
+```bash
+# Run a 3-act >21s story manifest end-to-end (supports --dry-run and automatic resume)
+python3 -m chain.cli run --manifest story.json --backend gflow --out-dir out/story
+
+# Print ready-to-paste MCP server config for Claude Code / Cursor / Antigravity
+python3 -m chain.cli mcp-config
+
+# Run full unit + FFmpeg + CLI + live stdio MCP protocol test suite
+python3 chain/test_chain_v04.py
+```
 
 ---
 
