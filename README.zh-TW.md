@@ -35,7 +35,7 @@
   - **真正總預算上限（`max_total_credits`）**：跨幕累計剩餘額度傳給每幕 `--max-credits`，多幕總消耗絕不超支。
   - **SHA-256 輸入指紋快取**：只有輸出檔存在且 prompt、設定與所有輸入檔雜湊完全吻合 `<act_id>.meta.json` 才跳過重跑，改任何參數自動失效重算。
   - **路徑防越界＋完整 `dry-run`**：阻擋 `act_id` / `output_filename` 路徑穿越，`dry-run` 即先檢查幕類型、檔案存在與總預算。
-  - **接縫 RGB MAE 實測＋`end_frame` 落地回鎖**：本地 `ffmpeg` 尾段反轉抽最後 1 幀、計算每處接縫 RGB MAE（`auto` 模式下僅於 MAE ≤ 18 才去重幀，超標則保留原幀並輸出 `seam_warning`）、每幕產 3×2 Contact Sheet 供人工／VLM 驗片，搭配 `acrossfade` 與 `-16 LUFS` 響度拉齊。
+  - **接縫 RGB MAE 實測＋`end_frame` 落地回鎖**：本地 `ffmpeg` 尾段反轉抽最後 1 幀、計算每處接縫 RGB MAE（`auto` 模式下僅於 MAE ≤ 18 才去重幀，超標則保留原幀並輸出 `seam_warning`）、每幕產 3×2 Contact Sheet 供人工／VLM 驗片，搭配逐幕等長微淡入淡出去爆音（多幕串接音畫零累積錯位）與 `-16 LUFS` 響度拉齊。
 - **一包三吃**：
   1. **CLI**：`python3 -m chain.cli {probe,last-frame,sheet,stitch,run,mcp-config}`
   2. **零相依 Stdio MCP Server**：`python3 -m chain.mcp_server`（純 Python 3.10+ 標準庫 JSON-RPC 2.0，支援 Antigravity / Claude Code / Cursor）

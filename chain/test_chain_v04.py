@@ -103,7 +103,18 @@ def test_ffmpeg_utils_and_seam_mae() -> None:
         assert len(meta["seams"]) == 2
         assert meta["seams"][0]["dropped_dup_frame"] is True and meta["seams"][0]["seam_warning"] is False
         assert meta["seams"][1]["dropped_dup_frame"] is False and meta["seams"][1]["seam_warning"] is True
-        print(f"✅ FFmpeg audio-pad tail-frame + seam MAE PASS (same={mae_same}, diff={mae_diff})")
+
+        # 5-segment A/V sync test: audio MUST stay locked to video duration (zero cumulative acrossfade drift!)
+        five_segs = []
+        for k in range(5):
+            sp = tmp / f"sync_{k}.mp4"
+            _make_synthetic_clip(sp, "teal", duration=1.0, with_audio=True)
+            five_segs.append(sp)
+        sync_out = tmp / "sync_5.mp4"
+        sync_meta = stitch_chain(five_segs, sync_out, fps=24, width=320, height=180, drop_join_duplicate="auto")
+        av_drift = abs(sync_meta["duration"] - sync_meta["audio_duration"])
+        assert av_drift < 0.05, f"5-segment A/V sync drifted: video={sync_meta['duration']}s vs audio={sync_meta['audio_duration']}s"
+        print(f"✅ FFmpeg audio-pad tail-frame + seam MAE + 5-seg A/V sync PASS (same={mae_same}, diff={mae_diff}, av_drift={av_drift:.3f}s)")
 
 
 def test_budget_cap_fingerprint_cache_and_path_guards() -> None:
@@ -172,6 +183,30 @@ def test_budget_cap_fingerprint_cache_and_path_guards() -> None:
         assert res3["acts"][0]["skipped"] is True
         assert res3["acts"][1]["skipped"] is False
         assert len(mock3.calls) == 1 and mock3.calls[0]["op"] == "extend"
+
+        # Edit ONLY act1 prompt in a 3-act chain -> act1, act2, AND act3 MUST all cascade-invalidate!
+        m3 = {
+            "name": "cascade_test",
+            "backend": "gflow",
+            "max_total_credits": 180,
+            "max_credits_per_act": 60,
+            "fps": 24,
+            "width": 320,
+            "height": 180,
+            "acts": [
+                {"id": "act1", "type": "anchor", "whitebox_mp4": str(wb), "prompt": "A1 v1"},
+                {"id": "act2", "type": "extend", "prompt": "A2 v1"},
+                {"id": "act3", "type": "extend", "prompt": "A3 v1"},
+            ],
+        }
+        c_dir = tmp / "cascade_out"
+        run_story_chain(m3, c_dir, backend_override=_MockGFlowBackend(["navy", "navy", "navy"]))
+        # Change act1 prompt & output color -> act1 lastframe bytes change -> act2 & act3 MUST both re-run!
+        m3["acts"][0]["prompt"] = "A1 v2 changed"
+        mock_casc = _MockGFlowBackend(["yellow", "purple", "white"])
+        res_casc = run_story_chain(m3, c_dir, backend_override=mock_casc)
+        assert len(mock_casc.calls) == 3, f"Expected cascading invalidation of all 3 acts, got {len(mock_casc.calls)}"
+        assert all(a["skipped"] is False for a in res_casc["acts"])
 
         # 4. GFlowBackend CLI arg-builder verification (including --end-frame and --max-credits)
         be = GFlowBackend(model="omni-1.2", max_credits=90, project_name="TestProj")

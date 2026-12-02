@@ -35,7 +35,7 @@ Plain text-based "extend video" prompts often drift in lighting (night → day) 
   - **True Total Budget Cap (`max_total_credits`)**: Tracks committed credit ceiling across all non-skipped acts so multi-act runs never exceed manifest budget.
   - **SHA-256 Input-Fingerprint Caching**: Skips regeneration ONLY when output MP4 exists and prompt, parameters, and every input file hash match `<act_id>.meta.json`.
   - **Path Confinement & Strict Dry-Run**: Blocks path traversal in `act_id` / `output_filename` and validates act types, files, and budget before touching any backend.
-  - **Seam-MAE Verification & `end_frame` Return Lock**: Local `ffmpeg` extracts the final video frame via reverse-tail decode, computes RGB MAE at every join (dropping frame 0 under `auto` ONLY when MAE ≤ 18, otherwise keeping frame 0 and emitting `seam_warning`), outputs 3×2 contact sheets for human/VLM visual QA, crossfades audio (`acrossfade`), and normalizes loudness to `-16 LUFS`.
+  - **Seam-MAE Verification & `end_frame` Return Lock**: Local `ffmpeg` extracts the final video frame via reverse-tail decode, computes RGB MAE at every join (dropping frame 0 under `auto` ONLY when MAE ≤ 18, otherwise keeping frame 0 and emitting `seam_warning`), outputs 3×2 contact sheets for human/VLM visual QA, crossfades/de-clicks audio with exact per-segment A/V duration lock (zero cumulative timeline shrinkage across 5+ acts), and normalizes loudness to `-16 LUFS`.
 - **Three Entrypoints**:
   1. **CLI**: `python3 -m chain.cli {probe,last-frame,sheet,stitch,run,mcp-config}`
   2. **Zero-Dep Stdio MCP Server**: `python3 -m chain.mcp_server` (pure Python 3.10+ stdlib JSON-RPC 2.0, works in Antigravity / Claude Code / Cursor)

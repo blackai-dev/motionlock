@@ -55,6 +55,7 @@ def probe_video(video_path: str | os.PathLike) -> dict:
         "nb_frames": nb_frames,
         "duration": round(duration, 4),
         "has_audio": a_stream is not None,
+        "audio_duration": round(float(a_stream.get("duration") or 0.0), 4) if a_stream else 0.0,
     }
 
 
@@ -247,37 +248,39 @@ def stitch_chain(
         v_labels.append(f"[v{idx}]")
 
         if any_audio:
-            dur = max(0.2, inf["duration"])
+            # Lock each segment's audio length to its exact post-trim video duration so multi-act A/V sync never drifts
+            v_frames = max(1, int(round(inf["duration"] * fps)) - (1 if drop_flags[idx] else 0))
+            seg_v_dur = v_frames / float(max(1, fps))
+            fade_d = min(max(0.0, audio_xfade_sec * 0.25), seg_v_dur * 0.2)
             if inf["has_audio"]:
                 start_a = trim_sec if drop_flags[idx] else 0.0
-                end_a = max(start_a + 0.15, dur)
-                filters.append(
-                    f"[{idx}:a]aresample=48000,aformat=channel_layouts=stereo,atrim={start_a:.4f}:{end_a:.4f},asetpts=PTS-STARTPTS[a{idx}]"
+                end_a = start_a + seg_v_dur
+                a_chain = (
+                    f"[{idx}:a]aresample=48000,aformat=channel_layouts=stereo,"
+                    f"atrim={start_a:.4f}:{end_a:.4f},asetpts=PTS-STARTPTS,"
+                    f"apad=whole_dur={seg_v_dur:.4f},atrim=0:{seg_v_dur:.4f}"
                 )
+                if fade_d >= 0.005:
+                    if idx > 0:
+                        a_chain += f",afade=t=in:st=0:d={fade_d:.4f}"
+                    if idx < len(infos) - 1:
+                        fade_out_st = max(0.0, seg_v_dur - fade_d)
+                        a_chain += f",afade=t=out:st={fade_out_st:.4f}:d={fade_d:.4f}"
+                a_chain += f"[a{idx}]"
+                filters.append(a_chain)
             else:
-                sil_dur = max(0.15, dur - (trim_sec if drop_flags[idx] else 0.0))
-                filters.append(
-                    f"anullsrc=r=48000:cl=stereo:d={sil_dur:.4f}[a{idx}]"
-                )
+                filters.append(f"anullsrc=r=48000:cl=stereo:d={seg_v_dur:.4f}[a{idx}]")
             a_labels.append(f"[a{idx}]")
 
     filters.append(f"{''.join(v_labels)}concat=n={len(segs)}:v=1:a=0[vout]")
 
     cmd = ["ffmpeg", "-y", "-v", "error", *inputs]
     if any_audio:
-        prev = a_labels[0]
-        for idx in range(1, len(a_labels)):
-            nxt = a_labels[idx]
-            out_lbl = f"[ax{idx}]"
-            if audio_xfade_sec > 0:
-                filters.append(f"{prev}{nxt}acrossfade=d={audio_xfade_sec:.3f}:c1=tri:c2=tri{out_lbl}")
-            else:
-                filters.append(f"{prev}{nxt}concat=n=2:v=0:a=1{out_lbl}")
-            prev = out_lbl
+        filters.append(f"{''.join(a_labels)}concat=n={len(segs)}:v=0:a=1[aconcat]")
         if loudnorm:
-            filters.append(f"{prev}loudnorm=I=-16:TP=-1.5:LRA=11[aout]")
+            filters.append("[aconcat]loudnorm=I=-16:TP=-1.5:LRA=11[aout]")
         else:
-            filters.append(f"{prev}anull[aout]")
+            filters.append("[aconcat]anull[aout]")
         cmd += ["-filter_complex", ";".join(filters), "-map", "[vout]", "-map", "[aout]"]
         cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf), "-preset", "medium"]
         cmd += ["-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(op)]
