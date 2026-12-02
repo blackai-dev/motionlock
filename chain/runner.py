@@ -343,12 +343,17 @@ def run_story_chain(
         adopt_legacy=adopt_legacy, fail_on_seam_warning=fail_on_seam_warning, backend_override=backend_override,
     )
     if dry_run:
-        return _run_story_chain_impl(dry_run=True, **kwargs)
+        return _preflight(**kwargs)
     out_root = Path(out_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
     with _exclusive_run_lock(out_root / ".motionlock.lock"):
-        _run_story_chain_impl(dry_run=True, **kwargs)  # preflight: raises before any paid call
+        _preflight(**kwargs)  # raises before any paid call
         return _run_story_chain_impl(dry_run=False, **kwargs)
+
+
+def _preflight(**kwargs: Any) -> dict[str, Any]:
+    with tempfile.TemporaryDirectory(prefix="motionlock-preflight-") as scratch:
+        return _run_story_chain_impl(dry_run=True, preflight_scratch=Path(scratch), **kwargs)
 
 
 def _run_story_chain_impl(
@@ -360,6 +365,7 @@ def _run_story_chain_impl(
     adopt_legacy: bool,
     fail_on_seam_warning: bool | None,
     backend_override: Any,
+    preflight_scratch: Path | None = None,
 ) -> dict[str, Any]:
     out_root = Path(out_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
@@ -407,7 +413,6 @@ def _run_story_chain_impl(
     prev_act_regenerated = False
     # Outputs (mp4 / sheet / last frame) of acts scheduled to regenerate; a later act that reads one of them is stale
     regenerating_outputs: set[Path] = set()
-    preflight_scratch = tempfile.TemporaryDirectory(prefix="motionlock-preflight-") if dry_run else None
 
     for idx, item in enumerate(validated_acts):
         act_id = item["id"]
@@ -506,12 +511,15 @@ def _run_story_chain_impl(
             act_reports.append(record)
             prev_last_frame = str(seg_last)
             if can_reuse:
-                # A real run re-extracts the tail from the reused MP4. If that differs from the saved PNG (e.g. an
-                # interrupted commit), downstream acts hash the new tail, so the preflight must hash it too.
-                real_tail = extract_last_frame(seg_mp4, Path(preflight_scratch.name) / f"{act_id}_tail.png")
+                # A real run re-derives the tail and contact sheet from the reused MP4. If they differ from the saved
+                # PNGs (e.g. an interrupted commit), downstream acts hash the new files, so the preflight must too.
+                real_tail = extract_last_frame(seg_mp4, preflight_scratch / f"{act_id}_tail.png")
                 if _file_sha256(real_tail) != _file_sha256(seg_last):
                     prev_last_frame = real_tail
                     regenerating_outputs.add(seg_last.resolve())
+                real_sheet = make_contact_sheet(seg_mp4, preflight_scratch / f"{act_id}_sheet.png", cols=3, rows=2)
+                if _file_sha256(real_sheet) != _file_sha256(seg_sheet):
+                    regenerating_outputs.add(seg_sheet.resolve())
             continue
 
         if can_reuse:
@@ -646,9 +654,6 @@ def _run_story_chain_impl(
         act_reports.append(record)
         segment_paths.append(str(seg_mp4))
         prev_last_frame = str(seg_last)
-
-    if preflight_scratch is not None:
-        preflight_scratch.cleanup()
 
     final_sheet = _safe_child_path(out_root, f"{final_mp4.stem}_12f.png", "final_sheet")
     committed_now = sim_committed if dry_run else _ledger_committed_total(ledger)

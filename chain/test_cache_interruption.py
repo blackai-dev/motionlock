@@ -150,5 +150,24 @@ class PreflightTailTests(unittest.TestCase):
         self.assertEqual(predicted, actual)
 
 
+    def test_preflight_predicts_regeneration_when_saved_sheet_is_stale(self) -> None:
+        self.manifest["acts"] = [
+            self.manifest["acts"][0],
+            {
+                "id": "b",
+                "type": "anchor",
+                "whitebox_mp4": self.manifest["acts"][0]["whitebox_mp4"],
+                "ref_images": [str(self.out / "a1_sheet.png")],
+                "prompt": "C",
+            },
+        ]
+        runner.run_story_chain(self.manifest, self.out, backend_override=_MockGFlowBackend(["navy"]))
+        _make_synthetic_clip(self.out / "a1.mp4", "red", with_audio=True)
+
+        predicted, actual, calls = self.preflight_vs_run("red")
+        self.assertEqual(calls, 1)
+        self.assertEqual(predicted, actual)
+
+
 if __name__ == "__main__":
     unittest.main()
