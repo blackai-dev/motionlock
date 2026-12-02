@@ -175,6 +175,17 @@ def _load_ledger(ledger_path: Path) -> dict[str, Any]:
         raise RuntimeError(
             f"Budget ledger {ledger_path} has an unexpected structure. Refusing to run; inspect or restore it manually."
         )
+    for index, entry in enumerate(data["entries"]):
+        if (
+            not isinstance(entry, dict)
+            or entry.get("status") not in ("reserved", "succeeded", "failed_unknown_charge")
+            or type(entry.get("cap")) is not int
+            or entry["cap"] <= 0
+        ):
+            raise RuntimeError(
+                f"Budget ledger {ledger_path} has an invalid entry at index {index}. "
+                "Refusing to run because spent budget is unknown; inspect or restore it manually."
+            )
     return data
 
 
@@ -197,11 +208,7 @@ def _exclusive_run_lock(lock_path: Path) -> Iterator[None]:
 
 def _ledger_committed_total(ledger: dict[str, Any]) -> int:
     """Sum reserved, succeeded, and unknown-charge caps across ALL runs so retries never exceed total budget."""
-    return sum(
-        int(e.get("cap", 0))
-        for e in ledger.get("entries", [])
-        if e.get("status") in ("reserved", "succeeded", "failed_unknown_charge")
-    )
+    return sum(entry["cap"] for entry in ledger["entries"])
 
 
 def validate_manifest(
