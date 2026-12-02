@@ -103,5 +103,52 @@ class CacheInterruptionTests(unittest.TestCase):
             self.assertEqual(backend.calls, [])
 
 
+class PreflightTailTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        whitebox = root / "whitebox.mp4"
+        _make_synthetic_clip(whitebox, "navy", with_audio=False)
+        self.out = root / "out"
+        self.manifest = {
+            "name": "tail",
+            "backend": "gflow",
+            "max_total_credits": 1000,
+            "max_credits_per_act": 100,
+            "width": 320,
+            "height": 180,
+            "acts": [
+                {"id": "a1", "type": "anchor", "whitebox_mp4": str(whitebox), "prompt": "A"},
+                {"id": "a2", "type": "extend", "prompt": "B"},
+            ],
+        }
+        runner.run_story_chain(self.manifest, self.out, backend_override=_MockGFlowBackend(["navy"]))
+
+    def preflight_vs_run(self, color: str = "navy") -> tuple[list[bool], list[bool], int]:
+        predicted = runner.run_story_chain(self.manifest, self.out, dry_run=True)
+        backend = _MockGFlowBackend([color])
+        actual = runner.run_story_chain(self.manifest, self.out, backend_override=backend)
+        return (
+            [a["would_skip_cached"] for a in predicted["acts"]],
+            [a["skipped"] for a in actual["acts"]],
+            len(backend.calls),
+        )
+
+    def test_consistent_tail_keeps_cache_reusable(self) -> None:
+        predicted, actual, calls = self.preflight_vs_run()
+        self.assertEqual(predicted, [True, True])
+        self.assertEqual(actual, [True, True])
+        self.assertEqual(calls, 0)
+
+    def test_preflight_predicts_regeneration_when_saved_tail_is_stale(self) -> None:
+        # An interrupted commit leaves a1.mp4 newer than a1_lastframe.png, which a2's cache was built from.
+        _make_synthetic_clip(self.out / "a1.mp4", "red", with_audio=True)
+
+        predicted, actual, calls = self.preflight_vs_run("red")
+        self.assertEqual(calls, 1)
+        self.assertEqual(predicted, actual)
+
+
 if __name__ == "__main__":
     unittest.main()
