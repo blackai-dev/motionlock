@@ -14,9 +14,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Sequence
+
+_SIZE_RE = re.compile(r"^([1-9]\d*)[x:]([1-9]\d*)$")
 
 
 def _run(cmd: list[str]) -> subprocess.CompletedProcess:
@@ -107,30 +111,76 @@ def extract_first_frame(video_path: str | os.PathLike, out_png: str | os.PathLik
     return str(op.resolve())
 
 
+def _parse_rgb_size(size: str) -> tuple[int, int]:
+    """Validate 'WxH' (or 'W:H') positive integer dimensions for raw RGB24 decoding."""
+    if not isinstance(size, str):
+        raise ValueError(f"size must be a 'WxH' string (got {type(size).__name__})")
+    m = _SIZE_RE.match(size.strip())
+    if not m:
+        raise ValueError(f"Invalid size {size!r}: expected positive 'WxH' dimensions (e.g. '160x90')")
+    return int(m.group(1)), int(m.group(2))
+
+
 def measure_seam_mae(frame_a_png: str | os.PathLike, frame_b_png: str | os.PathLike, size: str = "160x90") -> float:
     """
     Compute mean absolute RGB difference (0.0 = identical, 255.0 = max opposite) between
-    segment k-1's last frame and segment k's first frame using ffmpeg raw RGB24 decode (no extra deps).
+    two single-frame images (typically segment k-1's extracted last frame and segment k's
+    extracted first frame) using ffmpeg raw RGB24 decode (no extra deps).
+
+    Raises ValueError if either input decodes to more than one frame (e.g. MP4/MOV/animated
+    GIF/WebP) or produces an unexpected byte length. For comparing two video files directly,
+    use ``measure_video_seam_mae(prev_mp4, next_mp4)``.
     """
+    w, h = _parse_rgb_size(size)
+    expected_bytes = w * h * 3
+
     def _decode_rgb(path: str | os.PathLike) -> bytes:
         proc = subprocess.run(
             [
                 "ffmpeg", "-v", "error", "-i", str(path),
-                "-vf", f"scale={size}", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+                "-map", "0:v:0", "-an", "-sn", "-dn",
+                "-vsync", "0", "-frames:v", "2",
+                "-vf", f"scale={w}:{h}", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
             ],
             capture_output=True,
         )
         if proc.returncode != 0 or not proc.stdout:
             raise RuntimeError(f"Failed to decode RGB seam frame {path}: {proc.stderr.decode(errors='ignore')}")
-        return proc.stdout
+        raw = proc.stdout
+        if len(raw) > expected_bytes:
+            raise ValueError(
+                f"measure_seam_mae expects single-frame images ({expected_bytes} bytes at {w}x{h}), "
+                f"but {path} decoded to multiple frames ({len(raw)} bytes). "
+                "Extract frames first or call measure_video_seam_mae(prev_mp4, next_mp4)."
+            )
+        if len(raw) != expected_bytes:
+            raise ValueError(
+                f"Unexpected decoded RGB24 frame size for {path}: got {len(raw)} bytes, "
+                f"expected {expected_bytes} bytes for {w}x{h}."
+            )
+        return raw
 
     a = _decode_rgb(frame_a_png)
     b = _decode_rgb(frame_b_png)
-    n = min(len(a), len(b))
-    if n == 0:
-        return 255.0
-    total = sum(abs(x - y) for x, y in zip(a[:n], b[:n]))
-    return round(total / n, 3)
+    total = sum(abs(x - y) for x, y in zip(a, b))
+    return round(total / expected_bytes, 3)
+
+
+def measure_video_seam_mae(
+    prev_video: str | os.PathLike,
+    next_video: str | os.PathLike,
+    size: str = "160x90",
+) -> float:
+    """
+    Compute mean absolute RGB difference between ``prev_video``'s last frame and
+    ``next_video``'s first frame by extracting both single-frame PNGs first.
+    """
+    _parse_rgb_size(size)
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        prev_last = extract_last_frame(prev_video, tmp / "prev_last.png")
+        next_first = extract_first_frame(next_video, tmp / "next_first.png")
+        return measure_seam_mae(prev_last, next_first, size=size)
 
 
 def make_contact_sheet(
@@ -184,8 +234,6 @@ def stitch_chain(
       - Crossfades audio cleanly across seams (generates silent tracks for muted segments if mixed)
       - Optionally normalizes final loudness to -16 LUFS for social playback
     """
-    import tempfile
-
     segs = [str(Path(p).resolve()) for p in segment_paths]
     if not segs:
         raise ValueError("stitch_chain requires at least 1 segment")

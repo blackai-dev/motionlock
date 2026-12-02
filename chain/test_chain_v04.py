@@ -22,6 +22,7 @@ from chain.ffmpeg_utils import (
     extract_first_frame,
     extract_last_frame,
     measure_seam_mae,
+    measure_video_seam_mae,
     probe_video,
     stitch_chain,
 )
@@ -100,6 +101,61 @@ def test_ffmpeg_seam_av_sync_and_offset() -> None:
         mae_same = measure_seam_mae(lf, ff_same)
         mae_diff = measure_seam_mae(lf, ff_diff)
         assert mae_same < 5.0 and mae_diff > 80.0
+
+        # Issue #10: measure_seam_mae must reject multi-frame videos/animations instead of
+        # silently decoding every frame and returning a bogus MAE.
+        for bad_pair in ((r1, r2), (lf, r2), (r1, ff_same)):
+            try:
+                measure_seam_mae(*bad_pair)
+                raise AssertionError(f"Expected ValueError for multi-frame input {bad_pair}")
+            except ValueError as e:
+                assert "single-frame" in str(e).lower() or "multiple frames" in str(e).lower(), str(e)
+
+        anim_gif = tmp / "anim.gif"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc=s=160x90:r=10:d=0.3",
+                "-frames:v", "3", str(anim_gif),
+            ],
+            check=True,
+        )
+        try:
+            measure_seam_mae(anim_gif, ff_same)
+            raise AssertionError("Expected ValueError for animated GIF input")
+        except ValueError as e:
+            assert "multiple frames" in str(e).lower(), str(e)
+
+        # Invalid size strings must also fail fast before invoking ffmpeg
+        for bad_size in ("", "0x90", "160x-1", "160x90,format=gray", "not_a_size"):
+            try:
+                measure_seam_mae(lf, ff_same, size=bad_size)
+                raise AssertionError(f"Expected ValueError for invalid size {bad_size!r}")
+            except ValueError:
+                pass
+
+        # Dedicated video helper matches extracted PNG seam MAE (even when clip changes color mid-way)
+        r_to_b = tmp / "r_to_b.mp4"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-f", "lavfi", "-i", "color=c=red:s=320x180:r=24:d=0.5",
+                "-f", "lavfi", "-i", "color=c=blue:s=320x180:r=24:d=0.5",
+                "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+                "-map", "[v]", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(r_to_b),
+            ],
+            check=True,
+        )
+        r_to_b_last = Path(extract_last_frame(r_to_b, tmp / "r_to_b_last.png"))
+        expected_v_mae = measure_seam_mae(r_to_b_last, ff_diff)
+        actual_v_mae = measure_video_seam_mae(r_to_b, b1)
+        assert actual_v_mae == expected_v_mae and actual_v_mae < 5.0
+        assert measure_video_seam_mae(r1, b1) == mae_diff
+        try:
+            measure_video_seam_mae(r1, b1, size="bad")
+            raise AssertionError("Expected ValueError for invalid size in measure_video_seam_mae")
+        except ValueError:
+            pass
 
         meta = stitch_chain([r1, r2, b1], tmp / "stitched.mp4", fps=24, width=640, height=360, drop_join_duplicate="auto")
         assert meta["seams"][0]["dropped_dup_frame"] is True and meta["seams"][0]["seam_warning"] is False
