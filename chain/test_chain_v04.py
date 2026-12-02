@@ -392,6 +392,47 @@ def test_residual_boundary_regressions() -> None:
         print("✅ Residual boundary regressions R1-R10 PASS")
 
 
+def test_independent_whitebox_anchor_keeps_its_cache(old_cache: bool = False) -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        wb = root / "whitebox.mp4"
+        _make_synthetic_clip(wb, "navy", with_audio=False)
+        acts = [
+            {"id": "a1", "type": "anchor", "whitebox_mp4": str(wb), "prompt": "old"},
+            {"id": "a2", "type": "anchor", "whitebox_mp4": str(wb), "prompt": "independent"},
+            {"id": "a3", "type": "extend", "prompt": "after a2"},
+        ]
+        manifest = {"name": "cache-anchor", "backend": "gflow", "max_total_credits": 400,
+                    "max_credits_per_act": 100, "width": 320, "height": 180, "acts": acts}
+        out = root / "out"
+        run_story_chain(manifest, out, backend_override=_MockGFlowBackend(["navy"]))
+        meta = out / "a2.meta.json"
+        original = meta.read_bytes()
+        if old_cache:
+            from chain.runner import _fingerprint_with_frame
+
+            legacy = json.loads(original)
+            legacy["fingerprint"] = _fingerprint_with_frame(
+                manifest, acts[1], "gflow", "anchor", str(out / "a1_lastframe.png")
+            )
+            meta.write_text(json.dumps(legacy), encoding="utf-8")
+        before_plan = meta.read_bytes()
+        acts[0]["prompt"] = "changed"
+        plan = run_story_chain(manifest, out, dry_run=True)
+        assert [a["would_skip_cached"] for a in plan["acts"]] == [False, True, True]
+        assert meta.read_bytes() == before_plan
+        backend = _MockGFlowBackend(["red"])
+        result = run_story_chain(manifest, out, backend_override=backend)
+        assert [a["skipped"] for a in result["acts"]] == [False, True, True]
+        assert len(backend.calls) == 1
+        assert json.loads(meta.read_bytes()) == json.loads(original)
+        # A changed independent input must still invalidate the cache.
+        acts[1]["prompt"] = "new independent prompt"
+        manifest["max_total_credits"] = 600
+        changed = run_story_chain(manifest, out, dry_run=True)
+        assert [a["would_skip_cached"] for a in changed["acts"]] == [True, False, False]
+
+
 def test_cli_and_live_mcp_stdio() -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -421,5 +462,7 @@ if __name__ == "__main__":
     test_ffmpeg_seam_av_sync_and_offset()
     test_transactional_budget_cache_legacy_and_seam_gate()
     test_residual_boundary_regressions()
+    test_independent_whitebox_anchor_keeps_its_cache()
+    test_independent_whitebox_anchor_keeps_its_cache(old_cache=True)
     test_cli_and_live_mcp_stdio()
     print("\n🎉 All MotionLock v0.4 transactional & regression tests PASSED!")

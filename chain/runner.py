@@ -90,7 +90,14 @@ def compute_act_fingerprint(
     act_type: str,
     input_last_frame: str | None,
 ) -> str:
-    """Compute deterministic SHA-256 fingerprint of an act's full inputs, refs, and parameters."""
+    """Compute a fingerprint from the inputs the act actually consumes."""
+    frame = act.get("initial_frame") or input_last_frame
+    if bname == "gflow" and act_type == "anchor" and act.get("whitebox_mp4"):
+        frame = None
+    return _fingerprint_with_frame(manifest, act, bname, act_type, frame)
+
+
+def _fingerprint_with_frame(manifest, act, bname, act_type, frame):
     refs = act.get("ref_images") or []
     payload = {
         "schema": "motionlock-v0.4-fp2",
@@ -105,7 +112,7 @@ def compute_act_fingerprint(
         "whitebox_sha256": _file_sha256(act.get("whitebox_mp4")),
         "storyboard_sha256": _file_sha256(act.get("storyboard_png")),
         "hero_ref_sha256": _file_sha256(act.get("hero_ref_png")),
-        "initial_frame_sha256": _file_sha256(act.get("initial_frame") or input_last_frame),
+        "initial_frame_sha256": _file_sha256(frame),
         "end_frame_sha256": _file_sha256(act.get("end_frame")),
         "ref_sha256s": [_file_sha256(r) for r in refs],
     }
@@ -386,6 +393,20 @@ def _run_story_chain_impl(
                 timeout_sec=int(manifest.get("timeout_sec", 600)),
             )
 
+    # Snapshot old whitebox fingerprints before any predecessor tail can be
+    # overwritten. Only an exact old match can migrate to the independent key.
+    old_whitebox_fingerprints = {}
+    if bname == "gflow" and not force:
+        old_tail = manifest.get("initial_frame")
+        for item in validated_acts:
+            act = item["raw"]
+            if item["type"] == "anchor" and act.get("whitebox_mp4"):
+                frame = act.get("initial_frame") or old_tail
+                if frame:
+                    old_whitebox_fingerprints[item["id"]] = _fingerprint_with_frame(
+                        manifest, act, bname, item["type"], frame)
+            old_tail = str(_safe_child_path(out_root, f"{item['id']}_lastframe.png", "segment_lastframe"))
+
     segment_paths: list[str] = []
     act_reports: list[dict[str, Any]] = []
     prev_last_frame: str | None = manifest.get("initial_frame")
@@ -433,7 +454,9 @@ def _run_story_chain_impl(
                     "or --force to regenerate."
                 )
 
-        can_reuse = (not force) and (not cascaded) and has_existing_mp4 and (cached_fp == fp)
+        old_whitebox_key = old_whitebox_fingerprints.get(act_id)
+        migrate_key = bool(old_whitebox_key and cached_fp == old_whitebox_key and cached_fp != fp)
+        can_reuse = (not force) and (not cascaded) and has_existing_mp4 and (cached_fp == fp or migrate_key)
 
         current_committed = sim_committed if dry_run else _ledger_committed_total(ledger)
         remaining_budget = max(0, max_total_credits - current_committed)
@@ -572,6 +595,10 @@ def _run_story_chain_impl(
                 raise
 
         info = probe_video(seg_mp4)
+        if can_reuse and migrate_key:
+            metadata = json.loads(seg_meta_json.read_text(encoding="utf-8"))
+            metadata["fingerprint"] = fp
+            _atomic_write_json(seg_meta_json, metadata)
         make_contact_sheet(seg_mp4, seg_sheet, cols=3, rows=2)
         extract_last_frame(seg_mp4, seg_last)
 
