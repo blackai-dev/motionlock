@@ -31,11 +31,11 @@
 - **雙後端通吃**：
   - `--backend gflow`：串接官方 `gflow` CLI（第 1 幕 `video edit` 吃白模 MP4 → 後續幕 `video i2v --initial-frame` / `--end-frame`），Linux 下自動包 `xvfb-run` 不跳前景搶焦點。
   - `--backend muse`：直連使用者自己已登入的 Chrome CDP 分頁（`https://muse.ai/`），**不用裝 Windows 限定 Electron App、零帳密儲存**。
-- **工程防呆與接縫驗證**：
-  - **真正總預算上限（`max_total_credits`）**：跨幕累計剩餘額度傳給每幕 `--max-credits`，多幕總消耗絕不超支。
-  - **SHA-256 輸入指紋快取**：只有輸出檔存在且 prompt、設定與所有輸入檔雜湊完全吻合 `<act_id>.meta.json` 才跳過重跑，改任何參數自動失效重算。
-  - **路徑防越界＋完整 `dry-run`**：阻擋 `act_id` / `output_filename` 路徑穿越，`dry-run` 即先檢查幕類型、檔案存在與總預算。
-  - **接縫 RGB MAE 實測＋`end_frame` 落地回鎖**：本地 `ffmpeg` 尾段反轉抽最後 1 幀、計算每處接縫 RGB MAE（`auto` 模式下僅於 MAE ≤ 18 才去重幀，超標則保留原幀並輸出 `seam_warning`）、每幕產 3×2 Contact Sheet 供人工／VLM 驗片，搭配逐幕等長微淡入淡出去爆音（多幕串接音畫零累積錯位）與 `-16 LUFS` 響度拉齊。
+- **交易級安全與接縫驗證**：
+  - **持久化總預算帳本（`budget_ledger.json`）**：送出前預扣該幕上限，逾時／未知錯誤保留預扣額度，跨重試絕不超支 `max_total_credits`。
+  - **原子暫存寫入＋舊片保護**：先寫 `<act_id>.tmp.mp4` 經 `ffprobe` 驗過再 `os.replace` 替換原檔與 SHA-256 `<act_id>.meta.json`（含 `scene_geometry` 與 `hero_ref_png`）；遇到無指紋的舊版 MP4 預設停機防誤燒點數，需明傳 `--adopt-legacy` 或 `--force`。
+  - **全幕預檢＋連鎖 `dry-run`**：阻擋路徑穿越、起跑前驗證所有幕的類型／秒數／檔案，修改前幕時 `dry-run` 自動推算後續連鎖重算額度。
+  - **逐幕接縫門檻＋原音畫時間戳保留**：每幕跑完立刻算接縫 RGB MAE（可加 `--fail-on-seam-warning` 在下一幕送單前停機），剪接同時保留原始音畫起點時間差與等長微淡入淡出（5 幕實測 `av_drift = 0.000s`），並支援全域 `scene_geometry` 空間鎖與 `end_frame` 落地回鎖。
 - **一包三吃**：
   1. **CLI**：`python3 -m chain.cli {probe,last-frame,sheet,stitch,run,mcp-config}`
   2. **零相依 Stdio MCP Server**：`python3 -m chain.mcp_server`（純 Python 3.10+ 標準庫 JSON-RPC 2.0，支援 Antigravity / Claude Code / Cursor）
@@ -45,6 +45,7 @@
 1. **Flow MP4 音軌略長於視訊**：傳統 `ffmpeg -sseof -0.08` 常落空抽不到最後一幀；`chain/ffmpeg_utils.py` 改用尾段反轉取第 0 幀（`-sseof -0.6 -an -vf reverse -frames:v 1`）穩定命中。
 2. **飛天落地場景穿幫**：高空畫面往下接若只鎖起點，模型容易自己多畫出涼亭或石燈籠；在最終幕 manifest 加上 `"end_frame"` 指回第 1 幕原場景畫面並重跑，斷點續跑會自動跳過前兩幕（0 重複扣點），把人物精準送回原場景收勢。
 3. **參考圖觸發第三方內容保護**：提示詞避免寫電影名或導演名，改寫純原創角色描述即可避免誤判退點。
+4. **Known Issue — 強方向性地形（橋樑／走廊）高空回落 90° 融變**：旋轉對稱場景（圓形祭壇、雪原）飛天落地極穩；但窄橋等具單一主軸的地形，一旦飛入純天空失去地標，降落時被 `end_frame` 硬拉容易中段發生 90° 橋向融解。建議在 manifest 頂層宣告 `"scene_geometry"` 鎖死鏡頭與主軸夾角（例如全程左右橫向平行鏡頭），並務必肉眼／VLM 檢查每幕 Contact Sheet。
 
 ### 快速上手（v0.4）
 

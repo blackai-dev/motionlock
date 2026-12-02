@@ -54,8 +54,10 @@ def probe_video(video_path: str | os.PathLike) -> dict:
         "fps": round(fps, 4),
         "nb_frames": nb_frames,
         "duration": round(duration, 4),
+        "video_start_time": round(float(v_stream.get("start_time") or 0.0), 6),
         "has_audio": a_stream is not None,
         "audio_duration": round(float(a_stream.get("duration") or 0.0), 4) if a_stream else 0.0,
+        "audio_start_time": round(float(a_stream.get("start_time") or 0.0), 6) if a_stream else 0.0,
     }
 
 
@@ -248,26 +250,36 @@ def stitch_chain(
         v_labels.append(f"[v{idx}]")
 
         if any_audio:
-            # Lock each segment's audio length to its exact post-trim video duration so multi-act A/V sync never drifts
+            # Lock each segment's audio length to its exact post-trim video duration AND preserve original A/V start offset
             v_frames = max(1, int(round(inf["duration"] * fps)) - (1 if drop_flags[idx] else 0))
             seg_v_dur = v_frames / float(max(1, fps))
             fade_d = min(max(0.0, audio_xfade_sec * 0.25), seg_v_dur * 0.2)
             if inf["has_audio"]:
-                start_a = trim_sec if drop_flags[idx] else 0.0
-                end_a = start_a + seg_v_dur
-                a_chain = (
-                    f"[{idx}:a]aresample=48000,aformat=channel_layouts=stereo,"
-                    f"atrim={start_a:.4f}:{end_a:.4f},asetpts=PTS-STARTPTS,"
-                    f"apad=whole_dur={seg_v_dur:.4f},atrim=0:{seg_v_dur:.4f}"
-                )
+                av_offset = float(inf.get("audio_start_time", 0.0)) - float(inf.get("video_start_time", 0.0))
+                trim_video_shift = trim_sec if drop_flags[idx] else 0.0
+                # Net delay to apply after trimming: positive means audio starts AFTER video frame 0
+                net_offset = av_offset - trim_video_shift
+                a_parts = [f"[{idx}:a]aresample=48000", "aformat=channel_layouts=stereo", "asetpts=PTS-STARTPTS"]
+                if net_offset > 0.001:
+                    delay_ms = int(round(net_offset * 1000.0))
+                    a_parts.append(f"adelay={delay_ms}|{delay_ms}")
+                    a_parts.append(f"apad=whole_dur={seg_v_dur:.4f}")
+                    a_parts.append(f"atrim=0:{seg_v_dur:.4f}")
+                else:
+                    start_a = max(0.0, -net_offset)
+                    end_a = start_a + seg_v_dur
+                    a_parts.append(f"atrim={start_a:.4f}:{end_a:.4f}")
+                    a_parts.append("asetpts=PTS-STARTPTS")
+                    a_parts.append(f"apad=whole_dur={seg_v_dur:.4f}")
+                    a_parts.append(f"atrim=0:{seg_v_dur:.4f}")
+                a_parts.append("asetpts=PTS-STARTPTS")
                 if fade_d >= 0.005:
                     if idx > 0:
-                        a_chain += f",afade=t=in:st=0:d={fade_d:.4f}"
+                        a_parts.append(f"afade=t=in:st=0:d={fade_d:.4f}")
                     if idx < len(infos) - 1:
                         fade_out_st = max(0.0, seg_v_dur - fade_d)
-                        a_chain += f",afade=t=out:st={fade_out_st:.4f}:d={fade_d:.4f}"
-                a_chain += f"[a{idx}]"
-                filters.append(a_chain)
+                        a_parts.append(f"afade=t=out:st={fade_out_st:.4f}:d={fade_d:.4f}")
+                filters.append(",".join(a_parts) + f"[a{idx}]")
             else:
                 filters.append(f"anullsrc=r=48000:cl=stereo:d={seg_v_dur:.4f}[a{idx}]")
             a_labels.append(f"[a{idx}]")

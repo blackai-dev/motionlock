@@ -57,6 +57,8 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--out-dir", required=True, help="Output directory for acts, sheets, and final MP4")
     p_run.add_argument("--backend", choices=["gflow", "muse"], default=None, help="Override manifest backend")
     p_run.add_argument("--force", action="store_true", help="Re-generate acts even if segment MP4 already exists")
+    p_run.add_argument("--adopt-legacy", action="store_true", help="Adopt existing unfingerprinted legacy MP4s into .meta.json instead of halting")
+    p_run.add_argument("--fail-on-seam-warning", action="store_true", help="Halt immediately if any act exceeds seam MAE threshold before dispatching the next act")
     p_run.add_argument("--dry-run", action="store_true", help="Validate manifest & print planned steps without calling backends")
 
     sub.add_parser("mcp-config", help="Print ready-to-paste MCP server JSON config for Claude Code / Cursor / Antigravity.")
@@ -93,7 +95,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "run":
         manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
-        res = run_story_chain(manifest, args.out_dir, backend_name=args.backend, force=args.force, dry_run=args.dry_run)
+        res = run_story_chain(
+            manifest,
+            args.out_dir,
+            backend_name=args.backend,
+            force=args.force,
+            dry_run=args.dry_run,
+            adopt_legacy=args.adopt_legacy,
+            fail_on_seam_warning=True if args.fail_on_seam_warning else None,
+        )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
 

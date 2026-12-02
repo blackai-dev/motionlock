@@ -11,9 +11,12 @@ Build >20–60s coherent, zero-drift AI short films across **macOS, Linux, and W
 
 Plain text-based "extend video" prompts often drift in lighting (night → day) or character identity across segments. MotionLock v0.4 fixes this deterministically:
 1. **Act 1 Physical Anchor**: Lock body proportions, weapon alignment, and 360° camera geometry using a MotionLock `smpl_3d/` GVHMR + FootLock white-model MP4 (Google Flow `video edit`) or 6-beat storyboard PNG (Muse).
-2. **Local Pixel-Exact Tail Frame**: Extract the true final frame (`last_frame.png`) locally with `ffmpeg` (`-sseof -0.08`) and feed it explicitly as `first_frame` (I2V start frame) for Act 2..N.
-3. **Per-Act Visual QA**: Generate a 3×2 contact sheet after every segment before extending. If Act `k` drifts, delete only `actk.mp4` and re-run — previous acts are checkpointed and skipped automatically.
-4. **Frame-Exact Local Stitch**: Drop duplicate frame 0 on segments `2..N` (`trim=start_frame=1`), crossfade audio (`0.08s` triangular), and loudness-normalize to `-16 LUFS`.
+2. **Local Tail-Frame Anchoring + `scene_geometry`**: Extract the final video frame (`last_frame.png`) locally via reverse-tail decode (`-sseof -0.6 -an -vf reverse`) and pass it as `first_frame` for Act 2..N. For directional linear terrain (bridges, corridors, streets) that leaves the ground during aerial shots, set top-level `"scene_geometry"` in the manifest (declaring camera-to-axis orientation) + `"end_frame"` on the landing act to prevent mid-landing 90° terrain morphs.
+3. **Transactional Safety & Per-Act QA**:
+   - Persistent `budget_ledger.json` reserves credit caps before each dispatch and retains unknown-charge reservations across retries so total spend stays within `max_total_credits`.
+   - Outputs write to `<act_id>.tmp.mp4`, pass `ffprobe`, then atomically replace `<act_id>.mp4` + SHA-256 `<act_id>.meta.json`. Unfingerprinted legacy MP4s halt unless `--adopt-legacy` or `--force` is passed.
+   - Pass `--fail-on-seam-warning` to halt immediately before spending credits on Act `k+1` if Act `k`'s seam RGB MAE exceeds threshold.
+4. **A/V-Synced Local Stitch**: Under `auto`, drops duplicate frame 0 ONLY when seam MAE ≤ 18, preserves original `audio_start_time - video_start_time` offsets while locking per-segment A/V duration (`0.000s` cumulative drift), and normalizes loudness to `-16 LUFS`.
 
 ## Prerequisites
 

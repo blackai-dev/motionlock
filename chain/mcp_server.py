@@ -81,7 +81,11 @@ TOOLS: list[dict[str, Any]] = [
                 "fps": {"type": "integer", "default": 24},
                 "width": {"type": "integer", "default": 1280},
                 "height": {"type": "integer", "default": 720},
-                "drop_join_duplicate": {"type": "boolean", "default": True},
+                "drop_join_duplicate": {
+                    "oneOf": [{"type": "string", "enum": ["auto"]}, {"type": "boolean"}],
+                    "default": "auto",
+                    "description": "Use 'auto' (default) to drop frame 0 only when seam RGB MAE <= threshold.",
+                },
                 "audio_xfade_sec": {"type": "number", "default": 0.08},
                 "loudnorm": {"type": "boolean", "default": True},
             },
@@ -123,6 +127,8 @@ TOOLS: list[dict[str, Any]] = [
                 "out_dir": {"type": "string"},
                 "backend": {"type": "string", "enum": ["gflow", "muse"]},
                 "force": {"type": "boolean", "default": False},
+                "adopt_legacy": {"type": "boolean", "default": False},
+                "fail_on_seam_warning": {"type": "boolean", "default": False},
                 "dry_run": {"type": "boolean", "default": False},
             },
             "required": ["manifest_path", "out_dir"],
@@ -147,13 +153,15 @@ def _dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             )
         }
     if name == "motionlock_stitch_chain":
+        raw_drop = args.get("drop_join_duplicate", "auto")
+        drop_mode = "auto" if raw_drop == "auto" else bool(raw_drop)
         return stitch_chain(
             args["segment_paths"],
             args["out_mp4"],
             fps=int(args.get("fps", 24)),
             width=int(args.get("width", 1280)),
             height=int(args.get("height", 720)),
-            drop_join_duplicate=bool(args.get("drop_join_duplicate", True)),
+            drop_join_duplicate=drop_mode,
             audio_xfade_sec=float(args.get("audio_xfade_sec", 0.08)),
             loudnorm=bool(args.get("loudnorm", True)),
         )
@@ -194,6 +202,8 @@ def _dispatch_tool(name: str, args: dict[str, Any]) -> Any:
             backend_name=args.get("backend"),
             force=bool(args.get("force", False)),
             dry_run=bool(args.get("dry_run", False)),
+            adopt_legacy=bool(args.get("adopt_legacy", False)),
+            fail_on_seam_warning=args.get("fail_on_seam_warning"),
         )
     raise KeyError(f"Unknown tool: {name}")
 

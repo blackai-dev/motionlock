@@ -1,29 +1,43 @@
 #!/usr/bin/env python3
 """
-MotionLock v0.4 — Hardened Story-Chain Orchestrator (MIT)
+MotionLock v0.4 — Transactional Story-Chain Orchestrator (MIT)
 
 Single source of truth called by BOTH `chain/cli.py` and `chain/mcp_server.py`.
 Engineering guarantees:
   1. Strict path confinement: act IDs and output filenames cannot escape `out_dir`.
-  2. True total budget cap (`max_total_credits`): splits/tracks remaining budget across
-     all non-skipped acts so total worst-case spend can never exceed manifest budget.
-  3. Input-fingerprint cache invalidation (`<act_id>.meta.json`): skips regeneration ONLY
-     when segment MP4 exists AND SHA-256 fingerprint of prompt, settings, and every input
-     file matches verbatim.
-  4. Full upfront validation in BOTH `dry_run=True` and live runs.
-  5. Seam RGB MAE verification (`stitch_chain` under `drop_join_duplicate='auto'`).
+  2. Persistent total budget ledger (`budget_ledger.json`): reserves `act_budget_cap`
+     BEFORE dispatching each backend call and keeps reservation on timeout/unknown charge
+     across retries so cumulative allowed spend NEVER exceeds `max_total_credits`.
+  3. Transactional atomic writes (`<act_id>.tmp.mp4` -> verify -> `os.replace`) +
+     SHA-256 input-fingerprint caching (includes `hero_ref_png` and `scene_geometry`).
+  4. Legacy safety guard: refuses to silently overwrite unfingerprinted legacy MP4s unless
+     `force=True` or `adopt_legacy=True`.
+  5. Full upfront validation (act types, durations, files, budget) + cascading `dry_run`.
+  6. Immediate per-act seam RGB MAE check right after each act (optionally halts before
+     spending credits on the next act when `fail_on_seam_warning=True`).
+  7. Global `scene_geometry` spatial constraint auto-injected into every act prompt.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
 from .backends import GFlowBackend, MuseCDPBackend
-from .ffmpeg_utils import extract_last_frame, make_contact_sheet, probe_video, stitch_chain
+from .ffmpeg_utils import (
+    extract_first_frame,
+    extract_last_frame,
+    make_contact_sheet,
+    measure_seam_mae,
+    probe_video,
+    stitch_chain,
+)
 
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
@@ -35,6 +49,12 @@ def _safe_child_path(out_root: Path, filename: str, label: str) -> Path:
     if not resolved.is_relative_to(out_root):
         raise ValueError(f"Path escape blocked for {label}: {filename}")
     return resolved
+
+
+def _atomic_write_json(path: Path, obj: dict[str, Any]) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def _file_sha256(path: str | Path | None) -> str | None:
@@ -53,6 +73,14 @@ def _file_sha256(path: str | Path | None) -> str | None:
     return h.hexdigest()
 
 
+def _compose_prompt(manifest: dict[str, Any], act: dict[str, Any]) -> str:
+    base = str(act.get("prompt") or "").strip()
+    geom = str(manifest.get("scene_geometry") or "").strip()
+    if geom and geom not in base:
+        return f"{base}\n\nSCENE GEOMETRY LOCK: {geom}"
+    return base
+
+
 def compute_act_fingerprint(
     manifest: dict[str, Any],
     act: dict[str, Any],
@@ -60,19 +88,21 @@ def compute_act_fingerprint(
     act_type: str,
     input_last_frame: str | None,
 ) -> str:
-    """Compute deterministic SHA-256 fingerprint of an act's full inputs & parameters."""
+    """Compute deterministic SHA-256 fingerprint of an act's full inputs, refs, and parameters."""
     refs = act.get("ref_images") or []
     payload = {
-        "schema": "motionlock-v0.4-fp1",
+        "schema": "motionlock-v0.4-fp2",
         "backend": bname,
         "model": manifest.get("model", "omni-1.2") if bname == "gflow" else "muse",
         "aspect": manifest.get("aspect", "16:9"),
         "resolution": manifest.get("resolution", "720p"),
+        "scene_geometry": str(manifest.get("scene_geometry") or "").strip(),
         "type": act_type,
-        "prompt": str(act.get("prompt") or "").strip(),
+        "prompt": _compose_prompt(manifest, act),
         "duration": int(act.get("duration", 6 if act_type == "anchor" else 8)),
         "whitebox_sha256": _file_sha256(act.get("whitebox_mp4")),
         "storyboard_sha256": _file_sha256(act.get("storyboard_png")),
+        "hero_ref_sha256": _file_sha256(act.get("hero_ref_png")),
         "initial_frame_sha256": _file_sha256(act.get("initial_frame") or input_last_frame),
         "end_frame_sha256": _file_sha256(act.get("end_frame")),
         "ref_sha256s": [_file_sha256(r) for r in refs],
@@ -81,10 +111,33 @@ def compute_act_fingerprint(
     return hashlib.sha256(raw).hexdigest()
 
 
+def _validate_duration(bname: str, model: str, act_id: str, act_type: str, duration: Any, has_end_frame: bool) -> int:
+    try:
+        dur = int(duration)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Act '{act_id}' duration must be an integer, got {duration!r}") from exc
+    if dur <= 0:
+        raise ValueError(f"Act '{act_id}' duration must be > 0, got {dur}")
+    if bname == "gflow" and act_type == "extend":
+        if model in ("omni-1.2", "omni-1.2-flash"):
+            hi = 10 if has_end_frame else 15
+            if not (3 <= dur <= hi):
+                raise ValueError(f"Act '{act_id}' duration {dur} invalid for {model} (allowed: 3..{hi})")
+        elif model == "omni-flash":
+            if dur not in (4, 6, 8, 10):
+                raise ValueError(f"Act '{act_id}' duration {dur} invalid for omni-flash (allowed: 4, 6, 8, 10)")
+        elif model.startswith("veo"):
+            if dur not in (4, 6, 8):
+                raise ValueError(f"Act '{act_id}' duration {dur} invalid for {model} (allowed: 4, 6, 8)")
+    elif bname == "muse":
+        if not (3 <= dur <= 12):
+            raise ValueError(f"Act '{act_id}' duration {dur} out of safe Muse segment range (3..12)")
+    return dur
+
+
 def _resolve_budget(manifest: dict[str, Any], n_acts: int) -> tuple[int, int]:
     """
     Return (max_total_credits, default_per_act_cap).
-    Supports `max_total_credits` (preferred) + optional `max_credits_per_act`.
     Legacy `max_credits` alone is treated conservatively as `max_total_credits` so total spend never overshoots.
     """
     if "max_total_credits" in manifest:
@@ -105,12 +158,32 @@ def _resolve_budget(manifest: dict[str, Any], n_acts: int) -> tuple[int, int]:
     return total, per_act
 
 
+def _load_ledger(ledger_path: Path) -> dict[str, Any]:
+    if ledger_path.exists():
+        try:
+            data = json.loads(ledger_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("entries"), list):
+                return data
+        except Exception:
+            pass
+    return {"schema": "motionlock-budget-ledger-v1", "entries": []}
+
+
+def _ledger_committed_total(ledger: dict[str, Any]) -> int:
+    """Sum reserved, succeeded, and unknown-charge caps across ALL runs so retries never exceed total budget."""
+    return sum(
+        int(e.get("cap", 0))
+        for e in ledger.get("entries", [])
+        if e.get("status") in ("reserved", "succeeded", "failed_unknown_charge")
+    )
+
+
 def validate_manifest(
     manifest: dict[str, Any],
     out_root: Path,
     bname: str,
 ) -> tuple[Path, int, int, list[dict[str, Any]]]:
-    """Validate manifest structure, safe paths, input files, act types, and credit budget upfront."""
+    """Validate manifest structure, safe paths, input files, act types, durations, and credit budget upfront."""
     if bname not in ("gflow", "muse"):
         raise ValueError(f"Unsupported backend '{bname}'. Choose 'gflow' or 'muse'.")
 
@@ -123,6 +196,7 @@ def validate_manifest(
     final_name = str(manifest.get("output_filename") or f"{chain_name}_seamless.mp4")
     final_mp4 = _safe_child_path(out_root, final_name, "manifest.output_filename")
 
+    model = str(manifest.get("model", "omni-1.2"))
     max_total, default_per_act = _resolve_budget(manifest, len(acts))
     seen_ids: set[str] = set()
     validated: list[dict[str, Any]] = []
@@ -145,10 +219,16 @@ def validate_manifest(
         if not prompt:
             raise ValueError(f"Act '{act_id}' is missing a non-empty 'prompt'.")
 
+        dur_default = 6 if act_type == "anchor" else 8
+        dur = _validate_duration(bname, model, act_id, act_type, act.get("duration", dur_default), bool(act.get("end_frame")))
+
         refs = act.get("ref_images") or []
         for r in refs:
             if not Path(r).exists():
                 raise FileNotFoundError(f"Act '{act_id}' ref_image not found: {r}")
+
+        if act.get("hero_ref_png") and not Path(act["hero_ref_png"]).exists():
+            raise FileNotFoundError(f"Act '{act_id}' hero_ref_png not found: {act['hero_ref_png']}")
 
         if act.get("end_frame") and not Path(act["end_frame"]).exists():
             raise FileNotFoundError(f"Act '{act_id}' end_frame not found: {act['end_frame']}")
@@ -169,7 +249,7 @@ def validate_manifest(
                 sb = act.get("storyboard_png")
                 hero = refs[0] if refs else act.get("hero_ref_png")
                 if not sb or not hero:
-                    raise ValueError(f"muse anchor act '{act_id}' requires 'storyboard_png' and 'ref_images[0]'.")
+                    raise ValueError(f"muse anchor act '{act_id}' requires 'storyboard_png' and 'ref_images[0]' or 'hero_ref_png'.")
                 if not Path(sb).exists():
                     raise FileNotFoundError(f"Act '{act_id}' storyboard_png not found: {sb}")
                 if not Path(hero).exists():
@@ -184,7 +264,7 @@ def validate_manifest(
         if act_cap <= 0:
             raise ValueError(f"Act '{act_id}' max_credits must be > 0, got {act_cap}")
         explicit_budget_sum += act_cap
-        validated.append({"id": act_id, "type": act_type, "cap": act_cap, "raw": act})
+        validated.append({"id": act_id, "type": act_type, "duration": dur, "cap": act_cap, "raw": act})
 
     if bname == "gflow" and len(acts) > 1 and all("max_credits" in a for a in acts) and explicit_budget_sum > max_total:
         raise ValueError(
@@ -200,9 +280,11 @@ def run_story_chain(
     backend_name: str | None = None,
     force: bool = False,
     dry_run: bool = False,
+    adopt_legacy: bool = False,
+    fail_on_seam_warning: bool | None = None,
     backend_override: Any = None,
 ) -> dict[str, Any]:
-    """Execute a MotionLock v0.4 story manifest end-to-end with budget cap, fingerprint cache, and seam checks."""
+    """Execute a MotionLock v0.4 story manifest end-to-end with transactional budget, atomic cache, and per-act seam gate."""
     out_root = Path(out_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
 
@@ -213,6 +295,13 @@ def run_story_chain(
     fps = int(manifest.get("fps", 24))
     width = int(manifest.get("width", 1280))
     height = int(manifest.get("height", 720))
+    seam_thresh = float(manifest.get("seam_dup_threshold_mae", 18.0))
+    halt_on_seam = bool(manifest.get("fail_on_seam_warning", False)) if fail_on_seam_warning is None else bool(fail_on_seam_warning)
+
+    ledger_path = _safe_child_path(out_root, "budget_ledger.json", "budget_ledger")
+    ledger = _load_ledger(ledger_path)
+    prior_committed = _ledger_committed_total(ledger)
+    sim_committed = prior_committed
 
     backend: Any = backend_override
     if not dry_run and backend is None:
@@ -235,21 +324,25 @@ def run_story_chain(
     segment_paths: list[str] = []
     act_reports: list[dict[str, Any]] = []
     prev_last_frame: str | None = manifest.get("initial_frame")
-    committed_budget = 0
+    upstream_will_regen = False
 
-    for item in validated_acts:
+    for idx, item in enumerate(validated_acts):
         act_id = item["id"]
         act_type = item["type"]
+        act_dur = item["duration"]
         act = item["raw"]
         seg_mp4 = _safe_child_path(out_root, f"{act_id}.mp4", "segment_mp4")
+        seg_tmp_mp4 = _safe_child_path(out_root, f"{act_id}.tmp.mp4", "segment_tmp_mp4")
         seg_meta_json = _safe_child_path(out_root, f"{act_id}.meta.json", "segment_meta")
         seg_sheet = _safe_child_path(out_root, f"{act_id}_sheet.png", "segment_sheet")
         seg_last = _safe_child_path(out_root, f"{act_id}_lastframe.png", "segment_lastframe")
-        prompt = str(act["prompt"]).strip()
+        prompt = _compose_prompt(manifest, act)
 
+        uses_prev_tail = (act_type == "extend") and not act.get("initial_frame")
         start_frame = act.get("initial_frame") or prev_last_frame
         fp = compute_act_fingerprint(manifest, act, bname, act_type, start_frame)
 
+        has_existing_mp4 = seg_mp4.exists() and seg_mp4.stat().st_size > 1024
         cached_fp = None
         if seg_meta_json.exists():
             try:
@@ -257,14 +350,25 @@ def run_story_chain(
             except Exception:
                 cached_fp = None
 
-        can_reuse = (
-            not force
-            and seg_mp4.exists()
-            and seg_mp4.stat().st_size > 1024
-            and cached_fp == fp
-        )
+        # Legacy safety guard: unfingerprinted MP4 present without .meta.json
+        if has_existing_mp4 and cached_fp is None and not force:
+            if adopt_legacy:
+                if not dry_run:
+                    _atomic_write_json(seg_meta_json, {"id": act_id, "fingerprint": fp, "adopted_legacy": True})
+                cached_fp = fp
+            else:
+                raise RuntimeError(
+                    f"Legacy unfingerprinted video detected at {seg_mp4} (no {seg_meta_json.name}). "
+                    "Refusing to silently spend credits overwriting it. Re-run with --adopt-legacy to keep it "
+                    "or --force to regenerate."
+                )
 
-        remaining_budget = max(0, max_total_credits - committed_budget)
+        # If an upstream act is regenerating and this act depends on upstream's tail frame, cache MUST invalidate
+        cascaded = upstream_will_regen and uses_prev_tail
+        can_reuse = (not force) and (not cascaded) and has_existing_mp4 and (cached_fp == fp)
+
+        current_committed = sim_committed if dry_run else _ledger_committed_total(ledger)
+        remaining_budget = max(0, max_total_credits - current_committed)
         act_budget_cap = min(item["cap"], remaining_budget) if bname == "gflow" else 0
 
         record: dict[str, Any] = {
@@ -281,12 +385,18 @@ def run_story_chain(
 
         if dry_run:
             record["would_skip_cached"] = can_reuse
+            record["cascaded_invalidation"] = cascaded
             record["status"] = "dry_run"
             record["input_last_frame"] = start_frame
-            if not can_reuse and bname == "gflow":
-                if act_budget_cap <= 0:
-                    raise ValueError(f"Total budget ({max_total_credits}) exhausted before act '{act_id}'.")
-                committed_budget += act_budget_cap
+            if not can_reuse:
+                upstream_will_regen = True
+                if bname == "gflow":
+                    if act_budget_cap <= 0:
+                        raise ValueError(
+                            f"Total credit budget ({max_total_credits}) exhausted before act '{act_id}' "
+                            f"(committed={sim_committed})."
+                        )
+                    sim_committed += act_budget_cap
             act_reports.append(record)
             prev_last_frame = str(seg_last)
             continue
@@ -294,77 +404,115 @@ def run_story_chain(
         if can_reuse:
             record["skipped"] = True
         else:
+            upstream_will_regen = True
+            ledger_entry: dict[str, Any] | None = None
             if bname == "gflow":
                 if act_budget_cap <= 0:
                     raise ValueError(
                         f"Total credit budget ({max_total_credits}) exhausted before act '{act_id}' "
-                        f"(committed={committed_budget}). Increase max_total_credits to continue."
+                        f"(ledger committed={current_committed}). Increase max_total_credits to continue."
                     )
-                committed_budget += act_budget_cap
+                ledger_entry = {
+                    "id": act_id,
+                    "cap": act_budget_cap,
+                    "status": "reserved",
+                    "timestamp": round(time.time(), 3),
+                }
+                ledger["entries"].append(ledger_entry)
+                _atomic_write_json(ledger_path, ledger)
 
-            if act_type == "anchor":
-                refs = act.get("ref_images") or []
-                if bname == "gflow":
-                    wb = act.get("whitebox_mp4")
-                    if wb:
+            if seg_tmp_mp4.exists():
+                seg_tmp_mp4.unlink()
+
+            try:
+                if act_type == "anchor":
+                    refs = act.get("ref_images") or []
+                    if bname == "gflow":
+                        wb = act.get("whitebox_mp4")
+                        if wb:
+                            backend.render_anchor(
+                                whitebox_mp4=wb,
+                                prompt=prompt,
+                                out_mp4=str(seg_tmp_mp4),
+                                ref_images=refs,
+                                max_credits=act_budget_cap,
+                            )
+                        else:
+                            backend.extend_from_last_frame(
+                                last_frame_png=act["initial_frame"],
+                                prompt=prompt,
+                                out_mp4=str(seg_tmp_mp4),
+                                duration=act_dur,
+                                end_frame_png=act.get("end_frame"),
+                                max_credits=act_budget_cap,
+                            )
+                    else:
+                        sb = act["storyboard_png"]
+                        hero = refs[0] if refs else act["hero_ref_png"]
                         backend.render_anchor(
-                            whitebox_mp4=wb,
+                            storyboard_png=sb,
+                            hero_ref_png=hero,
                             prompt=prompt,
-                            out_mp4=str(seg_mp4),
-                            ref_images=refs,
+                            out_mp4=str(seg_tmp_mp4),
+                            duration=act_dur,
+                        )
+                else:
+                    if not start_frame or not Path(start_frame).exists():
+                        raise FileNotFoundError(
+                            f"Extend act '{act_id}' needs previous last frame PNG, but not found: {start_frame}"
+                        )
+                    record["input_last_frame"] = str(start_frame)
+                    if bname == "gflow":
+                        backend.extend_from_last_frame(
+                            last_frame_png=str(start_frame),
+                            prompt=prompt,
+                            out_mp4=str(seg_tmp_mp4),
+                            duration=act_dur,
+                            end_frame_png=act.get("end_frame"),
                             max_credits=act_budget_cap,
                         )
                     else:
                         backend.extend_from_last_frame(
-                            last_frame_png=act["initial_frame"],
+                            last_frame_png=str(start_frame),
                             prompt=prompt,
-                            out_mp4=str(seg_mp4),
-                            duration=int(act.get("duration", 8)),
-                            end_frame_png=act.get("end_frame"),
-                            max_credits=act_budget_cap,
+                            out_mp4=str(seg_tmp_mp4),
+                            duration=act_dur,
+                            extra_refs=act.get("ref_images") or (),
                         )
-                else:
-                    sb = act["storyboard_png"]
-                    hero = refs[0] if refs else act["hero_ref_png"]
-                    backend.render_anchor(
-                        storyboard_png=sb,
-                        hero_ref_png=hero,
-                        prompt=prompt,
-                        out_mp4=str(seg_mp4),
-                        duration=int(act.get("duration", 6)),
-                    )
-            else:
-                if not start_frame or not Path(start_frame).exists():
-                    raise FileNotFoundError(
-                        f"Extend act '{act_id}' needs previous last frame PNG, but not found: {start_frame}"
-                    )
-                record["input_last_frame"] = str(start_frame)
-                if bname == "gflow":
-                    backend.extend_from_last_frame(
-                        last_frame_png=str(start_frame),
-                        prompt=prompt,
-                        out_mp4=str(seg_mp4),
-                        duration=int(act.get("duration", 8)),
-                        end_frame_png=act.get("end_frame"),
-                        max_credits=act_budget_cap,
-                    )
-                else:
-                    backend.extend_from_last_frame(
-                        last_frame_png=str(start_frame),
-                        prompt=prompt,
-                        out_mp4=str(seg_mp4),
-                        duration=int(act.get("duration", 8)),
-                        extra_refs=act.get("ref_images") or (),
-                    )
 
-            seg_meta_json.write_text(
-                json.dumps({"id": act_id, "fingerprint": fp, "budget_cap": act_budget_cap}, indent=2),
-                encoding="utf-8",
-            )
+                # Verify temp output is a valid playable video BEFORE atomically replacing cached MP4 + meta
+                probe_video(seg_tmp_mp4)
+                os.replace(seg_tmp_mp4, seg_mp4)
+                _atomic_write_json(seg_meta_json, {"id": act_id, "fingerprint": fp, "budget_cap": act_budget_cap})
+                if ledger_entry is not None:
+                    ledger_entry["status"] = "succeeded"
+                    _atomic_write_json(ledger_path, ledger)
+            except Exception as exc:
+                if seg_tmp_mp4.exists():
+                    seg_tmp_mp4.unlink()
+                if ledger_entry is not None:
+                    # Keep reservation conservatively on timeout/unknown failure so retries never overshoot budget
+                    ledger_entry["status"] = "failed_unknown_charge"
+                    ledger_entry["error"] = str(exc)[:300]
+                    _atomic_write_json(ledger_path, ledger)
+                raise
 
         info = probe_video(seg_mp4)
         make_contact_sheet(seg_mp4, seg_sheet, cols=3, rows=2)
         extract_last_frame(seg_mp4, seg_last)
+
+        # Immediate per-act seam check BEFORE dispatching Act k+1
+        if idx > 0 and start_frame and Path(start_frame).exists():
+            with tempfile.TemporaryDirectory() as td:
+                first_png = extract_first_frame(seg_mp4, Path(td) / "first.png")
+                seam_mae = measure_seam_mae(start_frame, first_png)
+            record["seam_mae_rgb"] = seam_mae
+            record["seam_warning"] = seam_mae > seam_thresh
+            if halt_on_seam and seam_mae > seam_thresh:
+                raise RuntimeError(
+                    f"Per-act seam gate halted after '{act_id}': seam RGB MAE={seam_mae} > {seam_thresh}. "
+                    f"Inspect {seg_sheet} before spending credits on subsequent acts."
+                )
 
         record["meta"] = info
         record["status"] = "ok"
@@ -373,14 +521,16 @@ def run_story_chain(
         prev_last_frame = str(seg_last)
 
     final_sheet = _safe_child_path(out_root, f"{final_mp4.stem}_12f.png", "final_sheet")
+    committed_now = sim_committed if dry_run else _ledger_committed_total(ledger)
     result: dict[str, Any] = {
         "name": manifest.get("name", "chain"),
         "backend": bname,
         "out_dir": str(out_root),
         "budget": {
             "max_total_credits": max_total_credits if bname == "gflow" else 0,
-            "committed_budget_cap": committed_budget if bname == "gflow" else 0,
-            "remaining_budget_cap": max(0, max_total_credits - committed_budget) if bname == "gflow" else 0,
+            "committed_budget_cap": committed_now if bname == "gflow" else 0,
+            "remaining_budget_cap": max(0, max_total_credits - committed_now) if bname == "gflow" else 0,
+            "ledger_json": str(ledger_path) if bname == "gflow" else None,
         },
         "acts": act_reports,
     }
@@ -398,7 +548,7 @@ def run_story_chain(
         width=width,
         height=height,
         drop_join_duplicate=drop_mode,
-        seam_dup_threshold_mae=float(manifest.get("seam_dup_threshold_mae", 18.0)),
+        seam_dup_threshold_mae=seam_thresh,
         audio_xfade_sec=float(manifest.get("audio_xfade_sec", 0.08)),
         loudnorm=bool(manifest.get("loudnorm", True)),
     )
@@ -411,6 +561,6 @@ def run_story_chain(
     result["seams"] = final_meta.get("seams", [])
 
     report_path = out_root / "chain_report.json"
-    report_path.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
+    _atomic_write_json(report_path, result)
     result["report_json"] = str(report_path)
     return result
