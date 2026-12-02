@@ -168,7 +168,7 @@ class GFlowBackend:
 
 class MuseCDPBackend:
     """
-    Cross-platform (macOS / Linux / Windows) Muse backend over Chrome CDP.
+    Cross-platform (macOS / Linux) Muse backend over Chrome CDP.
     Connects ONLY to an already-signed-in `https://muse.ai/` tab (zero credential storage,
     zero focus stealing — never calls new_page() or bring_to_front()).
     """
