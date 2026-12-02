@@ -1,0 +1,44 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit config (V2 schema). Free for public repos. Reviews PRs against `main`.
+language: en-US
+reviews:
+  profile: chill
+  high_level_summary: true
+  poem: false
+  path_filters:
+    - "!assets/**"
+    - "!**/*.png"
+    - "!**/*.mp4"
+  path_instructions:
+    - path: "chain/runner.py"
+      instructions: |
+        This orchestrator can trigger PAID video generation. Review as a money-safety boundary:
+        - Budget ledger (budget_ledger.json) must fail closed: corrupt/unknown entries must stop the run, never reset spent budget to 0.
+        - Every local precondition and the full no-spend preflight must run BEFORE the first backend call or ledger reservation.
+        - Cache reuse must be provable: fingerprint covers all inputs; MP4 + .meta.json must stay a verifiable pair even if interrupted.
+        - Cascade invalidation depends only on the immediately previous act's tail frame; independent whitebox anchors must not.
+        - Flag any path that could dispatch a backend call more times than dry-run predicted.
+    - path: "chain/backends.py"
+      instructions: |
+        Backends spend real credits. Check max_credits is always passed through, timeouts keep the reservation (unknown charge),
+        and no code retries a submit automatically.
+    - path: "chain/ffmpeg_utils.py"
+      instructions: |
+        Check A/V timestamp offset is preserved (not just total duration), seam MAE logic, and that ffmpeg/ffprobe
+        arguments never interpolate untrusted strings into a shell.
+    - path: "chain/mcp_server.py"
+      instructions: |
+        MCP/CLI/runner must behave identically. Tool schemas must not set defaults that override manifest values
+        (e.g. fail_on_seam_warning). Validate all client-supplied paths and arguments.
+    - path: "chain/test_chain_v04.py"
+      instructions: |
+        Tests must use mock backends only and must never call a real paid backend.
+    - path: "**/*.md"
+      instructions: |
+        Supported platforms are Linux and macOS only. Flag any claim of Windows support.
+    - path: "smpl_3d/**"
+      instructions: |
+        Never commit SMPL / SMPL-X body models or pretrained weights (*.pkl, *.npz, *.pt); their license forbids redistribution.
+  auto_review:
+    enabled: true
+    drafts: false
