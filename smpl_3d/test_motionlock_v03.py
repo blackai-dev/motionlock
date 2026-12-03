@@ -7,12 +7,18 @@ MotionLock v0.3 verification tests:
 3. Optional real-asset smoke test against Ep11 SMPL_NEUTRAL.pkl & wuxia_13forms_guajian_5s.npz if present.
 """
 
+import ast
+import json
 import os
 import sys
 import tempfile
+import types
+from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from blender_smpl_fpv import configure_cycles_gpu_and_denoiser, resolve_render_config
+from colab_extract_gvhmr import check_pycolmap_simplevo_compat, resolve_camera_rotations
 from foot_contact_lock import (
     SMPL_L_ANKLE,
     SMPL_R_ANKLE,
@@ -145,9 +151,179 @@ def test_real_ep11_assets_if_available():
         print(f"✅ Real Ep11 NPZ foot-lock smoke test: {stats}")
 
 
+def test_colab_static_cam_pycolmap_guard_and_fallback():
+    class _StubPycolmap(types.ModuleType):
+        __motionlock_stub__ = True
+
+        def __getattr__(self, name):
+            if name.startswith("__"):
+                raise AttributeError(name)
+            return object
+
+    stub = _StubPycolmap("pycolmap")
+    ok, reason = check_pycolmap_simplevo_compat(stub)
+    assert not ok and "not installed" in reason
+
+    # Fallback enabled -> returns identity rotations + effective_static_cam=True
+    R, eff_static, note = resolve_camera_rotations(
+        "clip.mp4", 12, static_cam=False, fallback_static_cam=True, pycolmap_mod=stub
+    )
+    assert R.shape == (12, 3, 3)
+    assert np.allclose(R, np.eye(3))
+    assert eff_static is True
+    assert "fallback_static_cam" in note
+
+    # Fallback disabled -> raises actionable RuntimeError
+    try:
+        resolve_camera_rotations(
+            "clip.mp4", 12, static_cam=False, fallback_static_cam=False, pycolmap_mod=stub
+        )
+        raise AssertionError("Expected RuntimeError when fallback_static_cam=False")
+    except RuntimeError as exc:
+        assert "STATIC_CAM=1" in str(exc)
+
+    # Incompatible real pycolmap (Camera rejects kwargs -> TypeError)
+    bad_mod = types.ModuleType("pycolmap")
+    bad_mod.__version__ = "3.11.0"
+    bad_mod.Camera = object
+    ok_bad, reason_bad = check_pycolmap_simplevo_compat(bad_mod)
+    assert not ok_bad and "unavailable" in reason_bad
+
+    # Compatible pycolmap but SimpleVO fails at runtime -> graceful fallback
+    good_mod = types.ModuleType("pycolmap")
+    good_mod.__version__ = "0.6.1"
+
+    class _GoodCamera:
+        def __init__(self, *, model, width, height, params):
+            self.model = model
+
+    good_mod.Camera = _GoodCamera
+    assert check_pycolmap_simplevo_compat(good_mod)[0] is True
+
+    def _failing_vo(_vp):
+        raise TypeError("object() takes no arguments")
+
+    R2, eff2, note2 = resolve_camera_rotations(
+        "clip.mp4",
+        5,
+        static_cam=False,
+        fallback_static_cam=True,
+        pycolmap_mod=good_mod,
+        simple_vo_runner=_failing_vo,
+    )
+    assert R2.shape == (5, 3, 3) and eff2 is True and "TypeError" in note2
+
+    # Compatible pycolmap + working SimpleVO -> preserves VO rotations and static_cam=False
+    fake_vo = np.broadcast_to(np.eye(4, dtype=np.float32), (5, 4, 4)).copy()
+    fake_vo[:, :3, :3] *= 1.0
+    R3, eff3, note3 = resolve_camera_rotations(
+        "clip.mp4",
+        5,
+        static_cam=False,
+        fallback_static_cam=False,
+        pycolmap_mod=good_mod,
+        simple_vo_runner=lambda _vp: fake_vo,
+    )
+    assert R3.shape == (5, 3, 3) and eff3 is False and note3 == "simple_vo"
+
+
+def test_blender_t4_render_config_and_gpu_denoiser():
+    cfg_fast = resolve_render_config({})
+    assert cfg_fast["fast_t4"] is True
+    assert cfg_fast["render_samples"] == 12
+    assert cfg_fast["max_bounces"] == 3
+    assert cfg_fast["subsurf_levels"] == 0
+    assert cfg_fast["use_motion_blur"] is False
+    assert cfg_fast["use_adaptive_sampling"] is True
+
+    cfg_legacy = resolve_render_config({"FAST_T4": "0"})
+    assert cfg_legacy["fast_t4"] is False
+    assert cfg_legacy["render_samples"] == 24
+    assert cfg_legacy["max_bounces"] == 6
+    assert cfg_legacy["subsurf_levels"] == 1
+    assert cfg_legacy["use_motion_blur"] is True
+    assert cfg_legacy["use_adaptive_sampling"] is False
+
+    class _Dev:
+        def __init__(self, dtype):
+            self.type = dtype
+            self.use = False
+
+    class _Prefs:
+        def __init__(self, available):
+            self.compute_device_type = "NONE"
+            self._available = available
+            self.devices = []
+
+        def get_devices(self):
+            self.devices = [_Dev(d) for d in self._available.get(self.compute_device_type, [])]
+
+    class _Cycles:
+        device = "CPU"
+        use_denoising = False
+        denoiser = "OPENIMAGEDENOISE"
+        denoising_use_gpu = False
+        denoising_prefilter = "ACCURATE"
+
+    class _Scene:
+        def __init__(self):
+            self.cycles = _Cycles()
+
+    # T4 with OptiX available -> picks OPTIX + OPTIX denoiser
+    sc_optix = _Scene()
+    prefs_optix = _Prefs({"OPTIX": ["OPTIX", "CPU"], "CUDA": ["CUDA", "CPU"]})
+    dev, backend, denoiser = configure_cycles_gpu_and_denoiser(sc_optix, prefs_optix, "AUTO")
+    assert (dev, backend, denoiser) == ("GPU", "OPTIX", "OPTIX")
+
+    # CUDA-only GPU -> picks CUDA + GPU OpenImageDenoise (not silent CPU OIDN)
+    sc_cuda = _Scene()
+    prefs_cuda = _Prefs({"OPTIX": ["CPU"], "CUDA": ["CUDA", "CPU"]})
+    dev2, backend2, denoiser2 = configure_cycles_gpu_and_denoiser(sc_cuda, prefs_cuda, "AUTO")
+    assert (dev2, backend2, denoiser2) == ("GPU", "CUDA", "OPENIMAGEDENOISE(GPU)")
+    assert sc_cuda.cycles.denoising_use_gpu is True
+
+    # CPU-only host -> falls back cleanly to CPU + CPU OIDN
+    sc_cpu = _Scene()
+    prefs_cpu = _Prefs({"OPTIX": ["CPU"], "CUDA": ["CPU"]})
+    dev3, backend3, denoiser3 = configure_cycles_gpu_and_denoiser(sc_cpu, prefs_cpu, "AUTO")
+    assert (dev3, backend3, denoiser3) == ("CPU", "CPU", "OPENIMAGEDENOISE(CPU)")
+    assert sc_cpu.cycles.denoising_use_gpu is False
+
+
+def test_colab_notebook_valid_nbformat_ast_and_early_npz_persist():
+    repo_root = Path(__file__).resolve().parent.parent
+    nb_path = repo_root / "colab" / "MotionLock_Whitebox_Agy.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert nb["nbformat"] == 4
+    assert len(nb["cells"]) >= 4
+
+    code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
+    assert len(code_cells) >= 2
+    for cell in code_cells:
+        src = "".join(cell["source"])
+        ast.parse(src)
+
+    cell3_src = "".join(code_cells[-1]["source"])
+    # .npz copy to out_dir must occur BEFORE blender_smpl_fpv.py runs
+    idx_extract = cell3_src.index("colab_extract_gvhmr.py")
+    idx_npz_copy = cell3_src.index("shutil.copy2(npz_path, npz_dst)")
+    idx_blender = cell3_src.index("blender_smpl_fpv.py")
+    assert idx_extract < idx_npz_copy < idx_blender
+    assert "RENDER_ONLY_NPZ" in cell3_src
+    assert "FALLBACK_STATIC_CAM" in cell3_src
+    assert "FAST_T4" in cell3_src
+
+    skill_path = repo_root / "skills" / "motionlock-colab-whitebox" / "SKILL.md"
+    skill_md = skill_path.read_text(encoding="utf-8")
+    assert skill_md.index("cp -f /content/smpl_motion_gvhmr.npz") < skill_md.index("### Step 4:")
+
+
 if __name__ == "__main__":
     assert np.allclose(rodrigues_batch(np.zeros((2, 3))), np.eye(3))
     test_foot_contact_lock_reduces_slide_and_preserves_jump()
     test_gvhmr_bridge_contract()
     test_real_ep11_assets_if_available()
+    test_colab_static_cam_pycolmap_guard_and_fallback()
+    test_blender_t4_render_config_and_gpu_denoiser()
+    test_colab_notebook_valid_nbformat_ast_and_early_npz_persist()
     print("\n🎉 All MotionLock v0.3 tests PASSED!")

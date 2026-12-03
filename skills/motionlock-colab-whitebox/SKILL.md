@@ -54,20 +54,33 @@ Run inside **Google Colab's built-in Antigravity CLI (`agy`)** on a free or paid
        -vf "fps=24" -c:v libx264 -crf 18 -pix_fmt yuv420p -an "$CLEAN_VIDEO"
      ```
 
-### Step 3: World-Grounded GVHMR Extraction + Foot-Contact Lock
+### Step 3: World-Grounded GVHMR Extraction + Foot-Contact Lock (Persist `.npz` Immediately!)
 Run MotionLock's MIT GVHMR wrapper (uses a pure-PyTorch `pytorch3d.transforms` shim — zero C++ compilation):
 
 ```bash
-STATIC_CAM="${STATIC_CAM:-1}" # set 0 for moving/handheld camera
+STATIC_CAM="${STATIC_CAM:-1}" # default 1 (recommended on Colab T4); 0 attempts SimpleVO with automatic fallback
+FALLBACK_STATIC_CAM="${FALLBACK_STATIC_CAM:-1}" # set 0 to fail hard if pycolmap/SimpleVO is unavailable
 INPUT_VIDEO="$CLEAN_VIDEO" \
 SMPLX_NEUTRAL="$SMPLX_NEUTRAL" \
 OUT_NPZ="/content/smpl_motion_gvhmr.npz" \
 STATIC_CAM="$STATIC_CAM" \
+FALLBACK_STATIC_CAM="$FALLBACK_STATIC_CAM" \
 FPS=24 \
 python3 /content/motionlock/smpl_3d/colab_extract_gvhmr.py
 ```
 
-Verify `/content/smpl_motion_gvhmr.npz` exists and inspect its frame count before rendering.
+- **Caveat for `STATIC_CAM=0`**: Current Colab runtimes either omit `pycolmap` or ship a newer `pycolmap` API that differs from GVHMR's 2024 `SimpleVO` (`pycolmap.Camera` `TypeError`). By default (`FALLBACK_STATIC_CAM=1`), `colab_extract_gvhmr.py` logs a warning and falls back cleanly to `STATIC_CAM=1` instead of crashing.
+- **Persist `.npz` to Google Drive immediately before Blender starts** (so a free-tier T4 timeout or disconnect during Blender never wastes completed GVHMR + FootLock work):
+  ```bash
+  DRIVE_OUT="/content/drive/MyDrive/motionlock/out/${CLIP_STEM:-run}"
+  if [ -d /content/drive/MyDrive ]; then
+    mkdir -p "$DRIVE_OUT"
+    cp -f /content/smpl_motion_gvhmr.npz "$DRIVE_OUT/smpl_motion_gvhmr.npz"
+    echo "[Saved immediately] $DRIVE_OUT/smpl_motion_gvhmr.npz"
+  fi
+  ```
+- Verify `/content/smpl_motion_gvhmr.npz` exists and inspect its frame count before rendering.
+- **`.npz`-only fast exit**: If the user only needs the extracted 3D motion (to download from Drive and render locally on a faster desktop GPU), stop here and report `$DRIVE_OUT/smpl_motion_gvhmr.npz`.
 
 ### Step 4: Headless Blender 4.2 Setup + Fast Keyframe QA
 1. Install Blender 4.2.10 headless (skipped if already extracted):
@@ -81,26 +94,26 @@ Verify `/content/smpl_motion_gvhmr.npz` exists and inspect its frame count befor
    fi
    "$BLENDER_BIN" --version
    ```
-2. **Spot-check 3 keyframes first** (saves GPU minutes if framing or camera orbit needs tweaking):
+2. **Spot-check 3 keyframes first** (saves GPU minutes and confirms OptiX/CUDA GPU + GPU denoiser timing before full render):
    ```bash
    rm -rf /content/frames_qa && mkdir -p /content/frames_qa
    SMPL_NPZ="/content/smpl_motion_gvhmr.npz" \
    OUT_DIR="/content/frames_qa" \
-   RES_W=1280 RES_H=720 RENDER_SAMPLES=16 \
+   FAST_T4=1 RES_W=1280 RES_H=720 RENDER_SAMPLES=12 \
    ONLY_FRAMES="1,60,115" \
    "$BLENDER_BIN" --background --python-exit-code 1 --python /content/motionlock/smpl_3d/blender_smpl_fpv.py
    ```
-   (Adjust `ONLY_FRAMES` so indices stay within `1..N_FRAMES`, e.g., start / middle / end.)
+   (Adjust `ONLY_FRAMES` so indices stay within `1..N_FRAMES`, e.g., start / middle / end. Check the `[MotionLock 3D]` startup line to confirm `device=GPU` and `denoiser=OPTIX` or `OPENIMAGEDENOISE(GPU)` plus per-frame seconds.)
 3. Visually inspect the rendered QA PNGs (check ground alignment, sword clearance, and full-body framing) before kicking off the full sequence.
 
 ### Step 5: Full Cycles GPU Render + Encode Whitebox MP4 + Contact Sheet
-1. Render all frames into a clean per-run directory (avoiding leftover trailing PNGs from longer prior renders):
+1. Render all frames into a clean per-run directory (avoiding leftover trailing PNGs from longer prior renders). On free Colab T4, keep `FAST_T4=1` (OptiX/GPU denoiser, adaptive sampling `0.04`, 3 bounces, no per-frame subsurf) and `RENDER_SAMPLES=12` (or drop to `RES_W=960 RES_H=540 RENDER_SAMPLES=8` for extra-fast previews; use `FAST_T4=0 RENDER_SAMPLES=24` on L4/A100 if maximum polish is desired):
    ```bash
    FRAMES_DIR="/content/frames_hd_${CLIP_STEM:-run}"
    rm -rf "$FRAMES_DIR" && mkdir -p "$FRAMES_DIR"
    SMPL_NPZ="/content/smpl_motion_gvhmr.npz" \
    OUT_DIR="$FRAMES_DIR" \
-   RES_W=1280 RES_H=720 RENDER_SAMPLES=24 \
+   FAST_T4=1 RES_W=1280 RES_H=720 RENDER_SAMPLES=12 \
    "$BLENDER_BIN" --background --python-exit-code 1 --python /content/motionlock/smpl_3d/blender_smpl_fpv.py
    ```
 2. Encode muted 24fps H.264 white-model MP4 (matching MotionLock v0.3/v0.4 anchor expectations):
@@ -116,7 +129,7 @@ Verify `/content/smpl_motion_gvhmr.npz` exists and inspect its frame count befor
      /content/motionlock_whitebox_sheet.png --cols 3 --rows 2
    ```
 
-### Step 6: Persist Deliverables
-- If Google Drive is mounted (`/content/drive/MyDrive`), copy `/content/smpl_motion_gvhmr.npz`, `/content/motionlock_whitebox_360.mp4`, and `/content/motionlock_whitebox_sheet.png` into `/content/drive/MyDrive/motionlock/out/<clip_stem>/`.
+### Step 6: Persist Remaining Deliverables
+- If Google Drive is mounted (`/content/drive/MyDrive`), copy `/content/motionlock_whitebox_360.mp4` and `/content/motionlock_whitebox_sheet.png` into `/content/drive/MyDrive/motionlock/out/<clip_stem>/` (confirming `smpl_motion_gvhmr.npz` from Step 3 is already saved there).
 - Report final resolution, frame count, duration, and exact saved paths to the user.
 - Remind the user they can feed `motionlock_whitebox_360.mp4` directly into MotionLock v0.4 (`chain.cli run`) on macOS/Linux as the Act 1 physical anchor.

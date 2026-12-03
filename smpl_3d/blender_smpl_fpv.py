@@ -9,31 +9,179 @@ Usage:
     blender -b --python smpl_3d/blender_smpl_fpv.py
 
 Env vars:
-  SMPL_NPZ      : path to exported SMPL mesh/joints .npz (default: /content/smpl_motion.npz)
-  OUT_DIR       : output PNG frames directory (default: /content/frames_smpl_fpv)
-  RES_W, RES_H  : resolution (default: 1280x720)
-  RENDER_SAMPLES: Cycles samples (default: 24)
-  USE_EEVEE     : "1" for fast EEVEE_NEXT preview, "0" for Cycles GPU (default: "0")
-  FRAME_STEP    : render every Nth frame (default: 1)
-  ONLY_FRAMES   : optional comma-separated 1-based frames for quick spot-checks (e.g. "30,126")
+  SMPL_NPZ           : path to exported SMPL mesh/joints .npz (default: /content/smpl_motion.npz)
+  OUT_DIR            : output PNG frames directory (default: /content/frames_smpl_fpv)
+  RES_W, RES_H       : resolution (default: 1280x720)
+  RENDER_SAMPLES     : Cycles samples (default: 12 when FAST_T4=1, else 24)
+  FAST_T4            : "1" (default) for T4-optimized Cycles settings (OptiX/GPU denoiser, adaptive sampling,
+                       3 bounces, subsurf=0, motion blur off); "0" for legacy high-cost settings
+  USE_EEVEE          : "1" for fast EEVEE_NEXT preview, "0" for Cycles GPU (default: "0")
+  CYCLES_BACKEND     : "AUTO" (default: tries OPTIX -> CUDA -> CPU), or explicit "OPTIX" / "CUDA" / "CPU"
+  MAX_BOUNCES        : override Cycles max_bounces (default: 3 in FAST_T4, else 6)
+  SUBSURF_LEVELS     : SMPL mesh subdivision render levels (default: 0 in FAST_T4, else 1)
+  USE_MOTION_BLUR    : "1" or "0" (default: "0" in FAST_T4, else "1")
+  ADAPTIVE_THRESHOLD : Cycles adaptive sampling noise threshold (default: 0.04 in FAST_T4, 0 disables)
+  FRAME_STEP         : render every Nth frame (default: 1)
+  ONLY_FRAMES        : optional comma-separated 1-based frames for quick spot-checks (e.g. "30,126")
 """
 
 import math
 import os
+import time
 import numpy as np
-import bpy
-from mathutils import Vector, Matrix, Euler
+
+try:
+    import bpy
+    from mathutils import Vector, Matrix, Euler
+except ImportError:  # Allows importing pure-Python config helpers in pytest outside Blender
+    bpy = None
+    Vector = Matrix = Euler = None
 
 
-SMPL_NPZ = os.environ.get("SMPL_NPZ", "/content/smpl_motion.npz")
-OUT_DIR = os.environ.get("OUT_DIR", "/content/frames_smpl_fpv")
-RES_W = int(os.environ.get("RES_W", "1280"))
-RES_H = int(os.environ.get("RES_H", "720"))
-RENDER_SAMPLES = int(os.environ.get("RENDER_SAMPLES", "24"))
-USE_EEVEE = os.environ.get("USE_EEVEE", "0") == "1"
-FRAME_STEP = int(os.environ.get("FRAME_STEP", "1"))
-ONLY_FRAMES_ENV = os.environ.get("ONLY_FRAMES", "").strip()
-FPS = 24
+def _env_bool(name: str, default: bool, env=None) -> bool:
+    src = os.environ if env is None else env
+    raw = src.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_int(name: str, default: int, env=None) -> int:
+    src = os.environ if env is None else env
+    raw = src.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return int(raw)
+
+
+def _env_float(name: str, default: float, env=None) -> float:
+    src = os.environ if env is None else env
+    raw = src.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return float(raw)
+
+
+def resolve_render_config(env=None) -> dict:
+    """Resolve Cycles/EEVEE render settings from environment variables.
+
+    T4 optimization notes:
+    - Enabling ``OPTIX`` first (falling back to ``CUDA``) activates Turing RT cores & GPU OptiX denoising.
+    - When ``OPENIMAGEDENOISE`` is used, explicitly requesting GPU denoising avoids silent CPU OIDN stalls
+      on Colab's 2-vCPU Xeon (~24s/frame -> a few seconds/frame on T4).
+    - ``FAST_T4=1`` trims redundant bounces (3/1/2), enables adaptive sampling (0.04), skips per-frame
+      Catmull-Clark subsurf (SMPL's 6890 smooth-shaded verts already render cleanly at 720p), and disables
+      non-keyframed motion blur overhead.
+    """
+    src = os.environ if env is None else env
+    fast_t4 = _env_bool("FAST_T4", True, src)
+    max_bounces = _env_int("MAX_BOUNCES", 3 if fast_t4 else 6, src)
+    diffuse_bounces = min(max_bounces, 1 if fast_t4 else 3)
+    glossy_bounces = min(max_bounces, 2 if fast_t4 else 3)
+    backend = src.get("CYCLES_BACKEND", "AUTO").strip().upper() or "AUTO"
+    if backend not in ("AUTO", "OPTIX", "CUDA", "CPU"):
+        raise ValueError(f"Unsupported CYCLES_BACKEND={backend!r}; expected AUTO, OPTIX, CUDA, or CPU")
+    adaptive_threshold = _env_float("ADAPTIVE_THRESHOLD", 0.04 if fast_t4 else 0.0, src)
+    return {
+        "smpl_npz": src.get("SMPL_NPZ", "/content/smpl_motion.npz"),
+        "out_dir": src.get("OUT_DIR", "/content/frames_smpl_fpv"),
+        "res_w": _env_int("RES_W", 1280, src),
+        "res_h": _env_int("RES_H", 720, src),
+        "fast_t4": fast_t4,
+        "render_samples": _env_int("RENDER_SAMPLES", 12 if fast_t4 else 24, src),
+        "use_eevee": _env_bool("USE_EEVEE", False, src),
+        "cycles_backend": backend,
+        "max_bounces": max_bounces,
+        "diffuse_bounces": diffuse_bounces,
+        "glossy_bounces": glossy_bounces,
+        "subsurf_levels": max(0, _env_int("SUBSURF_LEVELS", 0 if fast_t4 else 1, src)),
+        "use_motion_blur": _env_bool("USE_MOTION_BLUR", not fast_t4, src),
+        "use_adaptive_sampling": adaptive_threshold > 0.0,
+        "adaptive_threshold": adaptive_threshold,
+        "frame_step": max(1, _env_int("FRAME_STEP", 1, src)),
+        "only_frames": src.get("ONLY_FRAMES", "").strip(),
+        "fps": 24,
+    }
+
+
+def configure_cycles_gpu_and_denoiser(scene, prefs, requested_backend: str = "AUTO") -> tuple[str, str, str]:
+    """Select the fastest available Cycles compute backend & GPU denoiser.
+
+    Tries ``OPTIX`` before ``CUDA`` in ``AUTO`` mode so NVIDIA T4/L4/A100 GPUs use RT cores and GPU
+    denoising instead of silently falling back to slow CPU OpenImageDenoise.
+
+    Returns ``(cycles_device, active_backend, active_denoiser)``.
+    """
+    candidates = ["OPTIX", "CUDA"] if requested_backend == "AUTO" else (
+        [] if requested_backend == "CPU" else [requested_backend]
+    )
+
+    active_backend = "CPU"
+    gpu_found = False
+    for backend in candidates:
+        try:
+            prefs.compute_device_type = backend
+            prefs.get_devices()
+        except Exception:
+            continue
+        matched = False
+        for d in prefs.devices:
+            if d.type == backend:
+                d.use = True
+                matched = True
+            else:
+                d.use = False
+        if matched:
+            active_backend = backend
+            gpu_found = True
+            break
+
+    if not gpu_found:
+        try:
+            prefs.compute_device_type = "NONE"
+        except Exception:
+            pass
+        scene.cycles.device = "CPU"
+    else:
+        scene.cycles.device = "GPU"
+
+    scene.cycles.use_denoising = True
+    active_denoiser = "OPENIMAGEDENOISE"
+    if active_backend == "OPTIX":
+        try:
+            scene.cycles.denoiser = "OPTIX"
+            active_denoiser = "OPTIX"
+        except Exception:
+            scene.cycles.denoiser = "OPENIMAGEDENOISE"
+    else:
+        scene.cycles.denoiser = "OPENIMAGEDENOISE"
+
+    if active_denoiser == "OPENIMAGEDENOISE":
+        if hasattr(scene.cycles, "denoising_use_gpu"):
+            scene.cycles.denoising_use_gpu = bool(gpu_found)
+        if hasattr(scene.cycles, "denoising_prefilter"):
+            try:
+                scene.cycles.denoising_prefilter = "FAST"
+            except Exception:
+                pass
+        if gpu_found and getattr(scene.cycles, "denoising_use_gpu", False):
+            active_denoiser = "OPENIMAGEDENOISE(GPU)"
+        else:
+            active_denoiser = "OPENIMAGEDENOISE(CPU)"
+
+    return scene.cycles.device, active_backend, active_denoiser
+
+
+_CFG = resolve_render_config()
+SMPL_NPZ = _CFG["smpl_npz"]
+OUT_DIR = _CFG["out_dir"]
+RES_W = _CFG["res_w"]
+RES_H = _CFG["res_h"]
+RENDER_SAMPLES = _CFG["render_samples"]
+USE_EEVEE = _CFG["use_eevee"]
+FRAME_STEP = _CFG["frame_step"]
+ONLY_FRAMES_ENV = _CFG["only_frames"]
+FPS = _CFG["fps"]
 
 
 def clear_scene():
@@ -175,11 +323,12 @@ def build_stage_and_lights(center_xy):
     add_area("TopFill", (cx, cy, 5.2), t, energy=220.0, size=3.5, color=(0.90, 0.93, 1.0))
 
 
-def setup_render(scene):
-    scene.render.resolution_x = RES_W
-    scene.render.resolution_y = RES_H
+def setup_render(scene, cfg=None):
+    cfg = _CFG if cfg is None else cfg
+    scene.render.resolution_x = cfg["res_w"]
+    scene.render.resolution_y = cfg["res_h"]
     scene.render.resolution_percentage = 100
-    scene.render.fps = FPS
+    scene.render.fps = cfg["fps"]
     scene.render.image_settings.file_format = "PNG"
     scene.view_settings.view_transform = "AgX"
     try:
@@ -188,49 +337,60 @@ def setup_render(scene):
         pass
     scene.view_settings.exposure = 0.15
 
-    if USE_EEVEE:
+    if cfg["use_eevee"]:
         scene.render.engine = "BLENDER_EEVEE_NEXT"
-        scene.eevee.taa_render_samples = max(RENDER_SAMPLES, 8)
+        scene.eevee.taa_render_samples = max(cfg["render_samples"], 8)
+        print(
+            f"[MotionLock 3D] Engine=BLENDER_EEVEE_NEXT, res={cfg['res_w']}x{cfg['res_h']}, "
+            f"samples={scene.eevee.taa_render_samples}",
+            flush=True,
+        )
     else:
         scene.render.engine = "CYCLES"
-        scene.cycles.samples = RENDER_SAMPLES
-        scene.cycles.use_denoising = True
-        scene.cycles.denoiser = "OPENIMAGEDENOISE"
-        scene.cycles.max_bounces = 6
-        scene.cycles.diffuse_bounces = 3
-        scene.cycles.glossy_bounces = 3
-        scene.render.use_motion_blur = True
-        scene.render.motion_blur_shutter = 0.06
+        scene.cycles.samples = cfg["render_samples"]
+        scene.cycles.max_bounces = cfg["max_bounces"]
+        scene.cycles.diffuse_bounces = cfg["diffuse_bounces"]
+        scene.cycles.glossy_bounces = cfg["glossy_bounces"]
+        if hasattr(scene.cycles, "use_adaptive_sampling"):
+            scene.cycles.use_adaptive_sampling = cfg["use_adaptive_sampling"]
+            if cfg["use_adaptive_sampling"]:
+                scene.cycles.adaptive_threshold = cfg["adaptive_threshold"]
+        if hasattr(scene.render, "use_persistent_data"):
+            scene.render.use_persistent_data = True
+        scene.render.use_motion_blur = cfg["use_motion_blur"]
+        if cfg["use_motion_blur"]:
+            scene.render.motion_blur_shutter = 0.06
         prefs = bpy.context.preferences.addons["cycles"].preferences
-        prefs.compute_device_type = "CUDA"
-        prefs.get_devices()
-        gpu_found = False
-        for d in prefs.devices:
-            if d.type in ("CUDA", "OPTIX"):
-                d.use = True
-                gpu_found = True
-            else:
-                d.use = False
-        scene.cycles.device = "GPU" if gpu_found else "CPU"
-        print(f"[MotionLock 3D] Cycles device={scene.cycles.device}, samples={RENDER_SAMPLES}")
+        device, backend, denoiser = configure_cycles_gpu_and_denoiser(
+            scene, prefs, requested_backend=cfg["cycles_backend"]
+        )
+        print(
+            f"[MotionLock 3D] Cycles device={device} backend={backend} denoiser={denoiser} "
+            f"res={cfg['res_w']}x{cfg['res_h']} samples={cfg['render_samples']} "
+            f"bounces={cfg['max_bounces']}/{cfg['diffuse_bounces']}/{cfg['glossy_bounces']} "
+            f"adaptive={cfg['adaptive_threshold']} subsurf={cfg['subsurf_levels']} "
+            f"motion_blur={cfg['use_motion_blur']} fast_t4={cfg['fast_t4']}",
+            flush=True,
+        )
 
 
 def main():
-    os.makedirs(OUT_DIR, exist_ok=True)
-    data = np.load(SMPL_NPZ)
+    cfg = resolve_render_config()
+    os.makedirs(cfg["out_dir"], exist_ok=True)
+    data = np.load(cfg["smpl_npz"])
     verts_seq = data["verts"]
     faces = data["faces"]
     joints_seq = data["joints"]
     rw_rot_seq = data["rw_rot"]
     n_frames = verts_seq.shape[0]
-    print(f"[MotionLock 3D] Loaded SMPL sequence: {n_frames} frames, {verts_seq.shape[1]} verts")
+    print(f"[MotionLock 3D] Loaded SMPL sequence: {n_frames} frames, {verts_seq.shape[1]} verts", flush=True)
 
     pelvis_xy = joints_seq[:, 0, :2]
     center_xy = (float(np.mean(pelvis_xy[:, 0])), float(np.mean(pelvis_xy[:, 1])))
 
     clear_scene()
     scene = bpy.context.scene
-    setup_render(scene)
+    setup_render(scene, cfg)
     build_stage_and_lights(center_xy)
 
     mat_mannequin = make_mat("SMPL_IvoryMannequin", (0.84, 0.82, 0.78), roughness=0.46, metallic=0.0, specular=0.35, coat=0.05)
@@ -245,10 +405,11 @@ def main():
     smpl_obj = bpy.data.objects.new("SMPL_Mannequin", mesh)
     bpy.context.collection.objects.link(smpl_obj)
     smpl_obj.data.materials.append(mat_mannequin)
-    subsurf = smpl_obj.modifiers.new(name="Subsurf", type="SUBSURF")
-    subsurf.levels = 1
-    subsurf.render_levels = 1
-    subsurf.subdivision_type = "CATMULL_CLARK"
+    if cfg["subsurf_levels"] > 0:
+        subsurf = smpl_obj.modifiers.new(name="Subsurf", type="SUBSURF")
+        subsurf.levels = cfg["subsurf_levels"]
+        subsurf.render_levels = cfg["subsurf_levels"]
+        subsurf.subdivision_type = "CATMULL_CLARK"
 
     jian_obj = create_straight_sword(mat_blade, mat_guard, mat_grip)
 
@@ -322,17 +483,19 @@ def main():
         pad = np.pad(pelvis[:, ax], k // 2, mode="edge")
         pelvis_smooth[:, ax] = np.convolve(pad, np.ones(k) / k, mode="valid")
 
-    if ONLY_FRAMES_ENV:
-        target_indices = [int(x.strip()) - 1 for x in ONLY_FRAMES_ENV.split(",") if x.strip()]
+    if cfg["only_frames"]:
+        target_indices = [int(x.strip()) - 1 for x in cfg["only_frames"].split(",") if x.strip()]
         target_indices = [idx for idx in target_indices if 0 <= idx < n_frames]
     else:
-        target_indices = list(range(0, n_frames, FRAME_STEP))
+        target_indices = list(range(0, n_frames, cfg["frame_step"]))
 
     end_azim_deg = -98.0
     sweep_deg = 330.0
     start_azim_deg = end_azim_deg - sweep_deg
+    t_render_start = time.time()
 
-    for f in target_indices:
+    for idx_pos, f in enumerate(target_indices, start=1):
+        t_frame = time.time()
         scene.frame_set(f + 1)
         mesh.vertices.foreach_set("co", verts_seq[f].ravel())
         mesh.update()
@@ -373,12 +536,19 @@ def main():
         roll = math.radians(3.8 * math.sin(2.0 * math.pi * u))
         cam_obj.rotation_euler = (q @ Euler((0.0, 0.0, roll), "XYZ").to_quaternion()).to_euler()
 
-        scene.render.filepath = os.path.join(OUT_DIR, f"frame_{f+1:04d}.png")
+        scene.render.filepath = os.path.join(cfg["out_dir"], f"frame_{f+1:04d}.png")
         bpy.ops.render.render(write_still=True)
-        if (f + 1) % 24 == 0 or f == target_indices[0] or len(target_indices) <= 6:
-            print(f"[MotionLock 3D] Rendered frame {f+1:04d}/{n_frames}", flush=True)
+        frame_sec = time.time() - t_frame
+        if idx_pos == 1 or (f + 1) % 24 == 0 or len(target_indices) <= 6 or idx_pos == len(target_indices):
+            avg_sec = (time.time() - t_render_start) / idx_pos
+            print(
+                f"[MotionLock 3D] Rendered frame {f+1:04d}/{n_frames} "
+                f"({idx_pos}/{len(target_indices)}, last={frame_sec:.2f}s, avg={avg_sec:.2f}s/f)",
+                flush=True,
+            )
 
-    print("[MotionLock 3D] Blender render complete!")
+    total_sec = time.time() - t_render_start
+    print(f"[MotionLock 3D] Blender render complete in {total_sec:.1f}s ({len(target_indices)} frames)!", flush=True)
 
 
 if __name__ == "__main__":
