@@ -13,9 +13,11 @@ Required uploaded files on Colab:
   MOTIONLOCK_DIR : /content/motionlock_smpl_3d (containing foot_contact_lock.py & import_rgbmocap_gvhmr.py)
 
 Optional env vars:
-  OUT_NPZ     : /content/smpl_motion_gvhmr.npz
-  STATIC_CAM  : "1" for fixed tripod camera (default "0" = supports moving camera via SimpleVO)
-  FPS         : output frame rate metadata for foot-contact lock (default "24")
+  OUT_NPZ             : /content/smpl_motion_gvhmr.npz
+  STATIC_CAM          : "1" for fixed tripod camera (default "1"); "0" enables moving camera via SimpleVO
+  FALLBACK_STATIC_CAM : "1" (default) to automatically fall back to STATIC_CAM=1 if pycolmap/SimpleVO fails;
+                        set "0" to fail hard when STATIC_CAM=0 cannot run SimpleVO
+  FPS                 : output frame rate metadata for foot-contact lock (default "24")
 """
 
 import os
@@ -23,13 +25,94 @@ import subprocess
 import sys
 import time
 
-t0 = time.time()
-INPUT_VIDEO = os.environ.get("INPUT_VIDEO", "/content/input_clip.mp4")
-SMPLX_NPZ = os.environ.get("SMPLX_NEUTRAL", "/content/SMPLX_NEUTRAL.npz")
-SMPL_PKL = os.environ.get("SMPL_NEUTRAL", "/content/SMPL_NEUTRAL.pkl")
-OUT_NPZ = os.environ.get("OUT_NPZ", "/content/smpl_motion_gvhmr.npz")
-STATIC_CAM = os.environ.get("STATIC_CAM", "1") == "1"
-FPS = float(os.environ.get("FPS", "24"))
+
+def is_stub_module(mod) -> bool:
+    """Return True if *mod* is missing or a MotionLock dummy import stub."""
+    return mod is None or bool(getattr(mod, "__motionlock_stub__", False))
+
+
+def check_pycolmap_simplevo_compat(pycolmap_mod) -> tuple[bool, str]:
+    """Verify that *pycolmap_mod* is a real package compatible with GVHMR SimpleVO.
+
+    GVHMR's SimpleVO constructs ``pycolmap.Camera(model=..., width=..., height=..., params=...)``.
+    When ``pycolmap`` is absent (replaced by ``_StubMod`` whose ``__getattr__`` returns ``object``)
+    or when an API-incompatible version is installed, calling ``Camera(...)`` raises ``TypeError``.
+    """
+    if is_stub_module(pycolmap_mod):
+        return False, "pycolmap is not installed (stubbed out for static-camera inference)"
+    camera_cls = getattr(pycolmap_mod, "Camera", None)
+    if camera_cls is None or camera_cls is object:
+        return False, "pycolmap.Camera is unavailable"
+    try:
+        camera_cls(
+            model="SIMPLE_PINHOLE",
+            width=640,
+            height=480,
+            params=[500.0, 320.0, 240.0],
+        )
+    except Exception as exc:
+        ver = getattr(pycolmap_mod, "__version__", "unknown")
+        return False, f"pycolmap {ver} Camera API incompatible with GVHMR SimpleVO ({type(exc).__name__}: {exc})"
+    return True, "ok"
+
+
+def resolve_camera_rotations(
+    video_path: str,
+    length: int,
+    *,
+    static_cam: bool,
+    fallback_static_cam: bool = True,
+    pycolmap_mod=None,
+    simple_vo_runner=None,
+):
+    """Return ``(R_w2c, effective_static_cam, note)`` for GVHMR inference.
+
+    - When ``static_cam=True``, returns identity rotations immediately.
+    - When ``static_cam=False``, validates ``pycolmap`` compatibility and runs ``simple_vo_runner``.
+      If ``pycolmap`` is missing/incompatible or ``SimpleVO`` fails:
+      - with ``fallback_static_cam=True``: logs a clear warning and falls back to ``static_cam=True``.
+      - with ``fallback_static_cam=False``: raises ``RuntimeError`` with actionable guidance.
+    """
+    import numpy as np
+
+    def _identity_rotations():
+        return np.broadcast_to(np.eye(3, dtype=np.float32), (length, 3, 3)).copy()
+
+    if static_cam:
+        return _identity_rotations(), True, "static_cam=True"
+
+    ok, reason = check_pycolmap_simplevo_compat(pycolmap_mod)
+    if not ok:
+        guidance = (
+            f"STATIC_CAM=0 requires a GVHMR-compatible pycolmap wheel, but {reason}. "
+            "Use STATIC_CAM=1 (recommended on Colab T4) or set FALLBACK_STATIC_CAM=1 to fall back automatically."
+        )
+        if fallback_static_cam:
+            print(f"[WARN][GVHMR] {guidance}", flush=True)
+            print("[WARN][GVHMR] Falling back to STATIC_CAM=1 (identity camera rotation).", flush=True)
+            return _identity_rotations(), True, f"fallback_static_cam ({reason})"
+        raise RuntimeError(guidance)
+
+    if simple_vo_runner is None:
+        raise RuntimeError("simple_vo_runner must be provided when static_cam=False")
+
+    try:
+        vo_results = simple_vo_runner(str(video_path))
+        R_w2c = np.asarray(vo_results[:, :3, :3], dtype=np.float32)
+        if R_w2c.shape != (length, 3, 3):
+            raise ValueError(f"SimpleVO returned rotation shape {R_w2c.shape}, expected ({length}, 3, 3)")
+        return R_w2c, False, "simple_vo"
+    except Exception as exc:
+        guidance = (
+            f"GVHMR SimpleVO failed under STATIC_CAM=0 ({type(exc).__name__}: {exc}). "
+            "Current Colab pycolmap wheels often diverge from GVHMR's 2024 SimpleVO API. "
+            "Re-run with STATIC_CAM=1 or set FALLBACK_STATIC_CAM=1 to fall back automatically."
+        )
+        if fallback_static_cam:
+            print(f"[WARN][GVHMR] {guidance}", flush=True)
+            print("[WARN][GVHMR] Falling back to STATIC_CAM=1 (identity camera rotation).", flush=True)
+            return _identity_rotations(), True, f"fallback_static_cam ({type(exc).__name__}: {exc})"
+        raise RuntimeError(guidance) from exc
 
 
 def run(cmd: str, tag: str):
@@ -44,45 +127,56 @@ def run(cmd: str, tag: str):
         sys.exit(p.returncode)
 
 
-# 0. Reassemble chunked SMPLX_NEUTRAL.npz if uploaded in <=25MB chunks (bypasses Jupyter 50MB PUT cap)
-if not os.path.exists(SMPLX_NPZ):
-    import glob
-    parts = sorted(glob.glob("/content/smplx.part.*"))
-    if parts:
-        print(f"[Setup] Reassembling {len(parts)} chunks -> {SMPLX_NPZ}", flush=True)
-        with open(SMPLX_NPZ, "wb") as out_f:
-            for pt in parts:
-                with open(pt, "rb") as in_f:
-                    out_f.write(in_f.read())
+def main():
+    t0 = time.time()
+    INPUT_VIDEO = os.environ.get("INPUT_VIDEO", "/content/input_clip.mp4")
+    SMPLX_NPZ = os.environ.get("SMPLX_NEUTRAL", "/content/SMPLX_NEUTRAL.npz")
+    SMPL_PKL = os.environ.get("SMPL_NEUTRAL", "/content/SMPL_NEUTRAL.pkl")
+    OUT_NPZ = os.environ.get("OUT_NPZ", "/content/smpl_motion_gvhmr.npz")
+    STATIC_CAM = os.environ.get("STATIC_CAM", "1") == "1"
+    FALLBACK_STATIC_CAM = os.environ.get("FALLBACK_STATIC_CAM", "1") == "1"
+    FPS = float(os.environ.get("FPS", "24"))
+    SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# Fail fast before spending GPU time on downloads/installs
-for label, path in [("INPUT_VIDEO", INPUT_VIDEO), ("SMPLX_NEUTRAL.npz", SMPLX_NPZ)]:
-    if not os.path.exists(path):
-        print(
-            f"[ERROR] Missing required file {label}: {path}\n"
-            f"  - Upload your clip to {INPUT_VIDEO}\n"
-            f"  - Register & download SMPLX_NEUTRAL.npz from https://smpl-x.is.tue.mpg.de/ and upload to {SMPLX_NPZ}",
-            flush=True,
-        )
-        sys.exit(2)
+    # 0. Reassemble chunked SMPLX_NEUTRAL.npz if uploaded in <=25MB chunks (bypasses Jupyter 50MB PUT cap)
+    if not os.path.exists(SMPLX_NPZ):
+        import glob
+        parts = sorted(glob.glob("/content/smplx.part.*"))
+        if parts:
+            print(f"[Setup] Reassembling {len(parts)} chunks -> {SMPLX_NPZ}", flush=True)
+            with open(SMPLX_NPZ, "wb") as out_f:
+                for pt in parts:
+                    with open(pt, "rb") as in_f:
+                        out_f.write(in_f.read())
 
-run("nvidia-smi", "gpu-check")
+    # Fail fast before spending GPU time on downloads/installs
+    for label, path in [("INPUT_VIDEO", INPUT_VIDEO), ("SMPLX_NEUTRAL.npz", SMPLX_NPZ)]:
+        if not os.path.exists(path):
+            print(
+                f"[ERROR] Missing required file {label}: {path}\n"
+                f"  - Upload your clip to {INPUT_VIDEO}\n"
+                f"  - Register & download SMPLX_NEUTRAL.npz from https://smpl-x.is.tue.mpg.de/ and upload to {SMPLX_NPZ}",
+                flush=True,
+            )
+            sys.exit(2)
 
-# 1. Clone GVHMR at runtime (external tool, never vendored in MIT repo)
-GVHMR_DIR = "/content/GVHMR"
-if not os.path.exists(GVHMR_DIR):
-    run(f"git clone --depth 1 https://github.com/zju3dv/GVHMR.git {GVHMR_DIR}", "clone-gvhmr")
+    run("nvidia-smi", "gpu-check")
 
-# 2. Install lightweight inference dependencies (prebuilt wheels, skips slow C++ compiles)
-run(
-    "pip install -q lightning hydra-core hydra-zen hydra_colorlog rich "
-    "timm einops smplx trimesh ultralytics lap av imageio ffmpeg-python yacs termcolor",
-    "pip-deps",
-)
-run(f"pip install -q --no-deps -e {GVHMR_DIR}", "install-gvhmr-editable")
+    # 1. Clone GVHMR at runtime (external tool, never vendored in MIT repo)
+    GVHMR_DIR = "/content/GVHMR"
+    if not os.path.exists(GVHMR_DIR):
+        run(f"git clone --depth 1 https://github.com/zju3dv/GVHMR.git {GVHMR_DIR}", "clone-gvhmr")
 
-# 3. Install pure-PyTorch pytorch3d.transforms shim ONLY if pytorch3d is not already installed
-shim_code = r'''
+    # 2. Install lightweight inference dependencies (prebuilt wheels, skips slow C++ compiles)
+    run(
+        "pip install -q lightning hydra-core hydra-zen hydra_colorlog rich "
+        "timm einops smplx trimesh ultralytics lap av imageio ffmpeg-python yacs termcolor",
+        "pip-deps",
+    )
+    run(f"pip install -q --no-deps -e {GVHMR_DIR}", "install-gvhmr-editable")
+
+    # 3. Install pure-PyTorch pytorch3d.transforms shim ONLY if pytorch3d is not already installed
+    shim_code = r'''
 import os, sys, site
 try:
     import pytorch3d.transforms  # noqa: F401
@@ -211,43 +305,43 @@ with open(os.path.join(ops_dir, "knn.py"), "w") as f:
     f.write("def knn_points(*a, **k): raise NotImplementedError('knn not needed for GVHMR inference')\n")
 print("[Shim] Installed pure-PyTorch pytorch3d.transforms + ops.knn shim at", pkg_dir)
 '''
-with open("/content/install_p3d_shim.py", "w") as f:
-    f.write(shim_code)
-run("python3 /content/install_p3d_shim.py", "pytorch3d-transforms-shim")
+    with open("/content/install_p3d_shim.py", "w") as f:
+        f.write(shim_code)
+    run("python3 /content/install_p3d_shim.py", "pytorch3d-transforms-shim")
 
-# 4. Stage pretrained checkpoints from camenduru/GVHMR HuggingFace mirror + body models
-ckpt_root = os.path.join(GVHMR_DIR, "inputs", "checkpoints")
-hf_base = "https://huggingface.co/camenduru/GVHMR/resolve/main"
-downloads = [
-    ("gvhmr/gvhmr_siga24_release.ckpt", f"{hf_base}/gvhmr/gvhmr_siga24_release.ckpt"),
-    ("hmr2/epoch=10-step=25000.ckpt", f"{hf_base}/hmr2/epoch=10-step=25000.ckpt"),
-    ("vitpose/vitpose-h-multi-coco.pth", f"{hf_base}/vitpose/vitpose-h-multi-coco.pth"),
-    ("yolo/yolov8x.pt", f"{hf_base}/yolo/yolov8x.pt"),
-]
-for rel, url in downloads:
-    dst = os.path.join(ckpt_root, rel)
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
-    if not os.path.exists(dst):
-        run(f"curl -fSL --retry 3 -o '{dst}' '{url}'", f"dl-{os.path.basename(rel)}")
+    # 4. Stage pretrained checkpoints from camenduru/GVHMR HuggingFace mirror + body models
+    ckpt_root = os.path.join(GVHMR_DIR, "inputs", "checkpoints")
+    hf_base = "https://huggingface.co/camenduru/GVHMR/resolve/main"
+    downloads = [
+        ("gvhmr/gvhmr_siga24_release.ckpt", f"{hf_base}/gvhmr/gvhmr_siga24_release.ckpt"),
+        ("hmr2/epoch=10-step=25000.ckpt", f"{hf_base}/hmr2/epoch=10-step=25000.ckpt"),
+        ("vitpose/vitpose-h-multi-coco.pth", f"{hf_base}/vitpose/vitpose-h-multi-coco.pth"),
+        ("yolo/yolov8x.pt", f"{hf_base}/yolo/yolov8x.pt"),
+    ]
+    for rel, url in downloads:
+        dst = os.path.join(ckpt_root, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if not os.path.exists(dst):
+            run(f"curl -fSL --retry 3 -o '{dst}' '{url}'", f"dl-{os.path.basename(rel)}")
 
-smplx_dst = os.path.join(ckpt_root, "body_models", "smplx", "SMPLX_NEUTRAL.npz")
-os.makedirs(os.path.dirname(smplx_dst), exist_ok=True)
-if not os.path.exists(smplx_dst):
-    os.symlink(os.path.abspath(SMPLX_NPZ), smplx_dst)
+    smplx_dst = os.path.join(ckpt_root, "body_models", "smplx", "SMPLX_NEUTRAL.npz")
+    os.makedirs(os.path.dirname(smplx_dst), exist_ok=True)
+    if not os.path.exists(smplx_dst):
+        os.symlink(os.path.abspath(SMPLX_NPZ), smplx_dst)
 
-if not os.path.exists(SMPL_PKL):
-    run(
-        f"curl -fSL --retry 3 -o '{SMPL_PKL}' "
-        "https://huggingface.co/vsadhu1/MotionGPT-smpl-models/resolve/main/smpl/SMPL_NEUTRAL.pkl",
-        "dl-smpl-neutral",
-    )
-smpl_dst = os.path.join(ckpt_root, "body_models", "smpl", "SMPL_NEUTRAL.pkl")
-os.makedirs(os.path.dirname(smpl_dst), exist_ok=True)
-if not os.path.exists(smpl_dst):
-    os.symlink(os.path.abspath(SMPL_PKL), smpl_dst)
+    if not os.path.exists(SMPL_PKL):
+        run(
+            f"curl -fSL --retry 3 -o '{SMPL_PKL}' "
+            "https://huggingface.co/vsadhu1/MotionGPT-smpl-models/resolve/main/smpl/SMPL_NEUTRAL.pkl",
+            "dl-smpl-neutral",
+        )
+    smpl_dst = os.path.join(ckpt_root, "body_models", "smpl", "SMPL_NEUTRAL.pkl")
+    os.makedirs(os.path.dirname(smpl_dst), exist_ok=True)
+    if not os.path.exists(smpl_dst):
+        os.symlink(os.path.abspath(SMPL_PKL), smpl_dst)
 
-# 5. Run GVHMR inference ONLY (directly calls hmr4d.utils.preproc — zero dependency on pytorch3d.renderer!)
-infer_py = rf'''
+    # 5. Run GVHMR inference ONLY (directly calls hmr4d.utils.preproc — zero dependency on pytorch3d.renderer!)
+    infer_py = rf'''
 import os, shutil, sys, types
 os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"
 from pathlib import Path
@@ -255,12 +349,17 @@ import torch
 from hydra import initialize_config_module, compose
 from hydra.utils import instantiate
 
+sys.path.insert(0, {SCRIPT_DIR!r})
+from colab_extract_gvhmr import resolve_camera_rotations
+
 video_path = Path({INPUT_VIDEO!r})
 static_cam = {STATIC_CAM!r}
+fallback_static_cam = {FALLBACK_STATIC_CAM!r}
 
 # Stub unused viz/training-only imports eagerly pulled by register_store_gvhmr()
 class _StubMod(types.ModuleType):
     __path__ = []
+    __motionlock_stub__ = True
     def __getattr__(self, name):
         if name.startswith("__"):
             raise AttributeError(name)
@@ -315,9 +414,13 @@ if dst_vid.resolve() != video_path.resolve():
     shutil.copy2(str(video_path), str(dst_vid))
 
 length, width, height = get_video_lwh(dst_vid)
-print(f"[GVHMR] Video={{dst_vid}} L={{length}} W={{width}} H={{height}} static_cam={{static_cam}}", flush=True)
+print(
+    f"[GVHMR] Video={{dst_vid}} L={{length}} W={{width}} H={{height}} "
+    f"static_cam={{static_cam}} fallback_static_cam={{fallback_static_cam}}",
+    flush=True,
+)
 
-# Preprocess: YOLO Tracker -> ViTPose -> HMR2 ViT Features -> optional SimpleVO
+# Preprocess: YOLO Tracker -> ViTPose -> HMR2 ViT Features -> guarded SimpleVO
 tracker = Tracker()
 bbx_xyxy = tracker.get_one_track(str(dst_vid)).float()
 bbx_xys = get_bbx_xys_from_xyxy(bbx_xyxy, base_enlarge=1.2).float()
@@ -330,11 +433,16 @@ torch.cuda.empty_cache()
 vit_features = Extractor().extract_video_features(str(dst_vid), bbx_xys)
 torch.cuda.empty_cache()
 
-if static_cam:
-    R_w2c = torch.eye(3).repeat(length, 1, 1)
-else:
-    vo_results = SimpleVO(str(dst_vid), scale=0.5, step=8, method="sift", f_mm=None).compute()
-    R_w2c = torch.from_numpy(vo_results[:, :3, :3])
+R_w2c_np, effective_static_cam, cam_note = resolve_camera_rotations(
+    str(dst_vid),
+    length,
+    static_cam=static_cam,
+    fallback_static_cam=fallback_static_cam,
+    pycolmap_mod=sys.modules.get("pycolmap"),
+    simple_vo_runner=lambda vp: SimpleVO(vp, scale=0.5, step=8, method="sift", f_mm=None).compute(),
+)
+print(f"[GVHMR] Camera mode={{cam_note}} effective_static_cam={{effective_static_cam}}", flush=True)
+R_w2c = torch.from_numpy(R_w2c_np)
 
 K_fullimg = estimate_K(width, height).repeat(length, 1, 1)
 data = {{
@@ -349,29 +457,33 @@ data = {{
 model = instantiate(cfg.model, _recursive_=False)
 model.load_pretrained_model(cfg.ckpt_path)
 model = model.eval().cuda()
-pred = detach_to_cpu(model.predict(data, static_cam=static_cam))
+pred = detach_to_cpu(model.predict(data, static_cam=effective_static_cam))
 
 out_pt = Path("/content/hmr4d_results.pt")
 torch.save(pred, out_pt)
 print("[GVHMR] Saved", out_pt, "keys:", list(pred["smpl_params_global"].keys()), flush=True)
 '''
-with open("/content/run_gvhmr_infer.py", "w", encoding="utf-8") as f:
-    f.write(infer_py)
+    with open("/content/run_gvhmr_infer.py", "w", encoding="utf-8") as f:
+        f.write(infer_py)
 
-run("python3 /content/run_gvhmr_infer.py", "gvhmr-infer")
+    run("python3 /content/run_gvhmr_infer.py", "gvhmr-infer")
 
-# 6. Bridge hmr4d_results.pt -> MotionLock Blender Z-up smpl_motion.npz + Foot-Contact Lock
-bridge_script = "/content/import_rgbmocap_gvhmr.py"
-if not os.path.exists(bridge_script):
-    bridge_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "import_rgbmocap_gvhmr.py")
+    # 6. Bridge hmr4d_results.pt -> MotionLock Blender Z-up smpl_motion.npz + Foot-Contact Lock
+    bridge_script = "/content/import_rgbmocap_gvhmr.py"
+    if not os.path.exists(bridge_script):
+        bridge_script = os.path.join(SCRIPT_DIR, "import_rgbmocap_gvhmr.py")
 
-run(
-    f"python3 '{bridge_script}' "
-    f"--input /content/hmr4d_results.pt "
-    f"--smpl-pkl '{SMPL_PKL}' "
-    f"--output '{OUT_NPZ}' "
-    f"--coord gvhmr --fps {FPS}",
-    "bridge-to-motionlock",
-)
+    run(
+        f"python3 '{bridge_script}' "
+        f"--input /content/hmr4d_results.pt "
+        f"--smpl-pkl '{SMPL_PKL}' "
+        f"--output '{OUT_NPZ}' "
+        f"--coord gvhmr --fps {FPS}",
+        "bridge-to-motionlock",
+    )
 
-print(f"\n[MotionLock GVHMR] DONE in {time.time() - t0:.1f}s -> {OUT_NPZ}", flush=True)
+    print(f"\n[MotionLock GVHMR] DONE in {time.time() - t0:.1f}s -> {OUT_NPZ}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
