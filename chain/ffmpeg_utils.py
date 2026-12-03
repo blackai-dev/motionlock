@@ -247,10 +247,23 @@ def stitch_chain(
         if infos[0]["has_audio"]:
             if loudnorm:
                 single_dur = infos[0]["duration"]
-                af = "loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000,aformat=channel_layouts=mono|stereo"
+                av_offset = float(infos[0].get("audio_start_time", 0.0)) - float(infos[0].get("video_start_time", 0.0))
+                a_parts = ["aresample=48000", "aformat=channel_layouts=mono|stereo"]
+                if av_offset > 0.001:
+                    delay_ms = int(round(av_offset * 1000.0))
+                    a_parts.extend(["asetpts=PTS-STARTPTS", f"adelay={delay_ms}:all=1"])
+                    if single_dur > 0:
+                        a_parts.extend([f"apad=whole_dur={single_dur:.4f}", f"atrim=0:{single_dur:.4f}"])
+                elif av_offset < -0.001:
+                    start_a = -av_offset
+                    if single_dur > 0:
+                        a_parts.extend(["asetpts=PTS-STARTPTS", f"atrim={start_a:.4f}:{start_a + single_dur:.4f}", "asetpts=PTS-STARTPTS"])
+                    else:
+                        a_parts.extend(["asetpts=PTS-STARTPTS", f"atrim=start={start_a:.4f}", "asetpts=PTS-STARTPTS"])
+                a_parts.extend(["loudnorm=I=-16:TP=-1.5:LRA=11", "aresample=48000", "aformat=channel_layouts=mono|stereo"])
                 if single_dur > 0:
-                    af += f",atrim=0:{single_dur:.4f},asetpts=PTS-STARTPTS"
-                cmd += ["-af", af]
+                    a_parts.extend([f"atrim=0:{single_dur:.4f}", "asetpts=PTS-STARTPTS"])
+                cmd += ["-af", ",".join(a_parts)]
             cmd += ["-c:a", "aac", "-b:a", "160k"]
         else:
             cmd += ["-an"]
