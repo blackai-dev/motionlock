@@ -199,8 +199,8 @@ def setup_render(scene):
         scene.cycles.max_bounces = 6
         scene.cycles.diffuse_bounces = 3
         scene.cycles.glossy_bounces = 3
-        scene.cycles.use_motion_blur = True
-        scene.cycles.motion_blur_shutter = 0.06
+        scene.render.use_motion_blur = True
+        scene.render.motion_blur_shutter = 0.06
         prefs = bpy.context.preferences.addons["cycles"].preferences
         prefs.compute_device_type = "CUDA"
         prefs.get_devices()

@@ -89,6 +89,15 @@ v0.2 的單幀相機空間模型（NLF）在快速轉身時容易腳底滑步、
 - `smpl_3d/import_rgbmocap_gvhmr.py` — 將 GVHMR（`hmr4d_results.pt`）、FlowHMR 或 RGB MoCap 匯出的 `63/69` 維 SMPL/SMPL-X 姿勢直轉 MotionLock Blender Z-up 格式（`--coord gvhmr`）。
 - `smpl_3d/foot_contact_lock.py` — 自動 IRLS 地面俯角校正＋支撐腳 XY 鎖定（同時保留真實騰空跳躍）。
 
+### 一鍵免費 Colab + Antigravity CLI（`agy`）白模工廠
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/blackai-dev/motionlock/blob/main/colab/MotionLock_Whitebox_Agy.ipynb)
+
+Google Colab（包含免費 T4 方案）現在直接在與 GPU kernel 同一台容器內建 **Antigravity CLI（`agy`）**，免本地 GPU、免折騰 Blender 環境就能產出 3D 白模：
+1. 點上方 **Open In Colab** 開啟 `colab/MotionLock_Whitebox_Agy.ipynb`，並切到 **Runtime → Change runtime type → T4 GPU**。
+2. 執行 **Cell 1**：掛載 Google Drive、拉下本 repo，並自動安裝 [`skills/motionlock-colab-whitebox/SKILL.md`](skills/motionlock-colab-whitebox/SKILL.md) 到 `~/.gemini/config/skills/`（與 `~/.gemini/skills/`）。
+3. 叫出 **Antigravity CLI**（`Ctrl+Shift+P` / `Cmd+Shift+P` → **Antigravity CLI**，或在 Colab Terminal 輸入 `agy`），下達 `/motionlock-colab-whitebox` 並指定 Google Drive 裡的來源影片與 `SMPLX_NEUTRAL.npz` —— `agy` 會自動處理黑屏裁切、GVHMR + FootLock 抽骨架、先抽 3 張關鍵幀 QA、跑無頭 Blender 4.2 Cycles GPU 算圖，最後把白模 MP4 與 3×2 Contact Sheet 存回 Drive。（Notebook 的 Cell 3 也保留了不透過 `agy` 的單格直跑版本。）
+
 ### 模型檔案說明（本專案不附帶 SMPL-X 權重）
 依官方授權規範，本 Repo **不含**任何 `SMPL-X` 或 `SMPL` 模型檔：
 1. 請至官方網站 [smpl-x.is.tue.mpg.de](https://smpl-x.is.tue.mpg.de/) 免費註冊並下載 `SMPLX_NEUTRAL.npz`（GVHMR 訓練基準為中性模型 `NEUTRAL`）。

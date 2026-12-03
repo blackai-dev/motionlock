@@ -311,7 +311,7 @@ Path(cfg.output_dir).mkdir(parents=True, exist_ok=True)
 Path(cfg.preprocess_dir).mkdir(parents=True, exist_ok=True)
 
 dst_vid = Path(cfg.video_path)
-if not dst_vid.exists():
+if dst_vid.resolve() != video_path.resolve():
     shutil.copy2(str(video_path), str(dst_vid))
 
 length, width, height = get_video_lwh(dst_vid)

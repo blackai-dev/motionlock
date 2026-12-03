@@ -89,6 +89,15 @@ Single-frame camera-space mocap (like NLF in v0.2) suffers from foot-sliding, fl
 - `smpl_3d/import_rgbmocap_gvhmr.py` — Converts GVHMR (`hmr4d_results.pt`), FlowHMR, or RGB MoCap SMPL/SMPL-X exports (`63` or `69` pose dims) straight into MotionLock's Blender Z-up contract (`--coord gvhmr`).
 - `smpl_3d/foot_contact_lock.py` — Automatic IRLS ground-plane tilt leveling + stance-foot XY lock that preserves true airborne jumps.
 
+### One-Click Free Colab + Antigravity CLI (`agy`) White-Model Factory
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/blackai-dev/motionlock/blob/main/colab/MotionLock_Whitebox_Agy.ipynb)
+
+Google Colab runtimes (including the free T4 tier) now include built-in **Antigravity CLI (`agy`)** running directly on the same GPU container as your notebook:
+1. Click **Open In Colab** above (`colab/MotionLock_Whitebox_Agy.ipynb`) and switch **Runtime → Change runtime type → T4 GPU**.
+2. Run **Cell 1** to mount Google Drive, clone this repo, and install [`skills/motionlock-colab-whitebox/SKILL.md`](skills/motionlock-colab-whitebox/SKILL.md) into `~/.gemini/config/skills/` (and `~/.gemini/skills/`).
+3. Open **Antigravity CLI** (`Ctrl+Shift+P` / `Cmd+Shift+P` → **Antigravity CLI**, or type `agy` in the Colab terminal) and invoke `/motionlock-colab-whitebox` with your clip path + `SMPLX_NEUTRAL.npz` on Drive — `agy` handles black-frame cleanup, GVHMR + FootLock extraction, 3-keyframe visual QA, headless Blender 4.2 Cycles rendering, and saving the final whitebox MP4 + contact sheet back to Google Drive. (A direct one-cell non-`agy` fallback is also included in Cell 3.)
+
 ### Setup Note (Body Models — Not Redistributed)
 Per official license terms, this repo does **not** bundle `SMPL-X` or `SMPL` model files:
 1. Register & download `SMPLX_NEUTRAL.npz` directly from [smpl-x.is.tue.mpg.de](https://smpl-x.is.tue.mpg.de/) (GVHMR is trained on `NEUTRAL`).
