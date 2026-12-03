@@ -243,14 +243,17 @@ def stitch_chain(
     op.parent.mkdir(parents=True, exist_ok=True)
 
     if len(segs) == 1:
-        cmd = ["ffmpeg", "-y", "-v", "error", "-i", segs[0], "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf)]
+        cmd = ["ffmpeg", "-y", "-v", "error", "-i", segs[0]]
+        if infos[0]["has_audio"] and loudnorm:
+            cmd += ["-vf", "setpts=PTS-STARTPTS"]
+        cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf)]
         if infos[0]["has_audio"]:
             if loudnorm:
                 single_dur = infos[0]["duration"]
                 av_offset = float(infos[0].get("audio_start_time", 0.0)) - float(infos[0].get("video_start_time", 0.0))
                 a_parts = ["aresample=48000", "aformat=channel_layouts=mono|stereo"]
                 if av_offset > 0.001:
-                    delay_ms = int(round(av_offset * 1000.0))
+                    delay_ms = round(av_offset * 1000.0)
                     a_parts.extend(["asetpts=PTS-STARTPTS", f"adelay={delay_ms}:all=1"])
                     if single_dur > 0:
                         a_parts.extend([f"apad=whole_dur={single_dur:.4f}", f"atrim=0:{single_dur:.4f}"])
