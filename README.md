@@ -59,6 +59,8 @@ python3 -m chain.cli run --manifest story.json --backend gflow --out-dir out/sto
 python3 -m chain.cli mcp-config
 
 # Run the full unit, failure-path (budget/timeout/partial-file/cache), FFmpeg, CLI & live stdio MCP test suite
+# (Inside an activated virtual environment, install pytest first if not already installed)
+python3 -m pip install pytest
 python3 -m pytest -v chain/
 ```
 
