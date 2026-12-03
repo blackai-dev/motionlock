@@ -186,7 +186,19 @@ def test_ffmpeg_seam_av_sync_and_offset() -> None:
         # Extract first silence_end and verify it's around ~0.18-0.25s (NOT shifted to 0.0s!)
         first_end = float(sd.split("silence_end:")[1].split()[0])
         assert 0.14 <= first_end <= 0.30, f"Audio start offset not preserved cleanly: silence_end={first_end}s"
-        print(f"✅ FFmpeg seam MAE + 5-seg A/V sync + 0.20s audio-offset preservation PASS (silence_end={first_end:.3f}s)")
+
+        # Single-segment loudnorm=True must also preserve positive audio start_time offset and cap duration
+        del_single_out = tmp / "del_single_stitched.mp4"
+        del_single_meta = stitch_chain([delayed1], del_single_out, loudnorm=True)
+        assert abs(del_single_meta["duration"] - del_single_meta["audio_duration"]) < 0.05
+        sd_single = subprocess.run(
+            ["ffmpeg", "-i", str(del_single_out), "-af", "silencedetect=noise=-40dB:d=0.10", "-f", "null", "-"],
+            capture_output=True, text=True, check=True,
+        ).stderr
+        assert "silence_end:" in sd_single, f"Expected preserved single-seg initial silence delay (~0.20s), stderr:\n{sd_single}"
+        single_end = float(sd_single.split("silence_end:")[1].split()[0])
+        assert 0.14 <= single_end <= 0.30, f"Single-seg audio start offset not preserved cleanly: silence_end={single_end}s"
+        print(f"✅ FFmpeg seam MAE + 5-seg A/V sync + 0.20s audio-offset preservation PASS (silence_end={first_end:.3f}s, single={single_end:.3f}s)")
 
 
 def test_transactional_budget_cache_legacy_and_seam_gate() -> None:

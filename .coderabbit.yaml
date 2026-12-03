@@ -30,7 +30,7 @@ reviews:
       instructions: |
         MCP/CLI/runner must behave identically. Tool schemas must not set defaults that override manifest values
         (e.g. fail_on_seam_warning). Validate all client-supplied paths and arguments.
-    - path: "chain/test_chain_v04.py"
+    - path: "chain/test_*.py"
       instructions: |
         Tests must use mock backends only and must never call a real paid backend.
     - path: "**/*.md"

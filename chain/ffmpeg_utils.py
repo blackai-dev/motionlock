@@ -243,10 +243,30 @@ def stitch_chain(
     op.parent.mkdir(parents=True, exist_ok=True)
 
     if len(segs) == 1:
-        cmd = ["ffmpeg", "-y", "-v", "error", "-i", segs[0], "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf)]
+        cmd = ["ffmpeg", "-y", "-v", "error", "-i", segs[0]]
+        if infos[0]["has_audio"] and loudnorm:
+            cmd += ["-vf", "setpts=PTS-STARTPTS"]
+        cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf)]
         if infos[0]["has_audio"]:
             if loudnorm:
-                cmd += ["-af", "loudnorm=I=-16:TP=-1.5:LRA=11"]
+                single_dur = infos[0]["duration"]
+                av_offset = float(infos[0].get("audio_start_time", 0.0)) - float(infos[0].get("video_start_time", 0.0))
+                a_parts = ["aresample=48000", "aformat=channel_layouts=mono|stereo"]
+                if av_offset > 0.001:
+                    delay_ms = round(av_offset * 1000.0)
+                    a_parts.extend(["asetpts=PTS-STARTPTS", f"adelay={delay_ms}:all=1"])
+                    if single_dur > 0:
+                        a_parts.extend([f"apad=whole_dur={single_dur:.4f}", f"atrim=0:{single_dur:.4f}"])
+                elif av_offset < -0.001:
+                    start_a = -av_offset
+                    if single_dur > 0:
+                        a_parts.extend(["asetpts=PTS-STARTPTS", f"atrim={start_a:.4f}:{start_a + single_dur:.4f}", "asetpts=PTS-STARTPTS"])
+                    else:
+                        a_parts.extend(["asetpts=PTS-STARTPTS", f"atrim=start={start_a:.4f}", "asetpts=PTS-STARTPTS"])
+                a_parts.extend(["loudnorm=I=-16:TP=-1.5:LRA=11", "aresample=48000", "aformat=channel_layouts=mono|stereo"])
+                if single_dur > 0:
+                    a_parts.extend([f"atrim=0:{single_dur:.4f}", "asetpts=PTS-STARTPTS"])
+                cmd += ["-af", ",".join(a_parts)]
             cmd += ["-c:a", "aac", "-b:a", "160k"]
         else:
             cmd += ["-an"]
@@ -288,6 +308,7 @@ def stitch_chain(
     v_labels: list[str] = []
     a_labels: list[str] = []
     trim_sec = 1.0 / max(1, fps)
+    total_v_frames = 0
 
     for idx, inf in enumerate(infos):
         v_chain = f"[{idx}:v]fps={fps},scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
@@ -297,9 +318,10 @@ def stitch_chain(
         filters.append(v_chain)
         v_labels.append(f"[v{idx}]")
 
+        v_frames = max(1, int(round(inf["duration"] * fps)) - (1 if drop_flags[idx] else 0))
+        total_v_frames += v_frames
         if any_audio:
             # Lock each segment's audio length to its exact post-trim video duration AND preserve original A/V start offset
-            v_frames = max(1, int(round(inf["duration"] * fps)) - (1 if drop_flags[idx] else 0))
             seg_v_dur = v_frames / float(max(1, fps))
             fade_d = min(max(0.0, audio_xfade_sec * 0.25), seg_v_dur * 0.2)
             if inf["has_audio"]:
@@ -336,9 +358,14 @@ def stitch_chain(
 
     cmd = ["ffmpeg", "-y", "-v", "error", *inputs]
     if any_audio:
+        total_v_dur = total_v_frames / float(max(1, fps))
         filters.append(f"{''.join(a_labels)}concat=n={len(segs)}:v=0:a=1[aconcat]")
         if loudnorm:
-            filters.append("[aconcat]loudnorm=I=-16:TP=-1.5:LRA=11[aout]")
+            # loudnorm upsamples internally to 192kHz and on newer FFmpeg (7/8+) can pad a trailing tail;
+            # resample back to 48kHz and lock final audio duration to the concatenated video length.
+            filters.append(
+                f"[aconcat]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000,aformat=channel_layouts=stereo,atrim=0:{total_v_dur:.4f},asetpts=PTS-STARTPTS[aout]"
+            )
         else:
             filters.append("[aconcat]anull[aout]")
         cmd += ["-filter_complex", ";".join(filters), "-map", "[vout]", "-map", "[aout]"]

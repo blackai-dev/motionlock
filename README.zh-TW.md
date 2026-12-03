@@ -58,8 +58,10 @@ python3 -m chain.cli run --manifest story.json --backend gflow --out-dir out/sto
 # 印出可直接貼進 Claude Code / Cursor / Antigravity 的 MCP 設定 JSON
 python3 -m chain.cli mcp-config
 
-# 跑完整單元測試＋真實 stdio MCP 協定測試
-python3 chain/test_chain_v04.py
+# 跑完整單元測試（含預算帳本、逾時殘檔、快取中斷、FFmpeg、CLI 與真實 stdio MCP 協定測試）
+# （建議在虛擬環境中執行，若尚未安裝 pytest 先安裝）
+python3 -m pip install pytest
+python3 -m pytest -v chain/
 ```
 
 ---

@@ -58,8 +58,10 @@ python3 -m chain.cli run --manifest story.json --backend gflow --out-dir out/sto
 # Print ready-to-paste MCP server config for Claude Code / Cursor / Antigravity
 python3 -m chain.cli mcp-config
 
-# Run full unit + FFmpeg + CLI + live stdio MCP protocol test suite
-python3 chain/test_chain_v04.py
+# Run the full unit, failure-path (budget/timeout/partial-file/cache), FFmpeg, CLI & live stdio MCP test suite
+# (Inside an activated virtual environment, install pytest first if not already installed)
+python3 -m pip install pytest
+python3 -m pytest -v chain/
 ```
 
 ---
