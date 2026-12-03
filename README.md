@@ -11,6 +11,7 @@ Supported platforms are macOS and Linux. Windows is not supported.
 [繁體中文說明](README.zh-TW.md) · [Prompt Templates](PROMPTS.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-16a34a?style=flat-square)](LICENSE)
+[![v0.5 Commercial Showcase Kit](https://img.shields.io/badge/v0.5-Commercial_Showcase_Kit-ea580c?style=flat-square)](#v05-commercial-showcase-kit-director-skill--720-green-screen-bank--kinetic-end-cards)
 [![v0.4 21s+ Chain + MCP](https://img.shields.io/badge/v0.4-21s+_Tail--Frame_Chain_+_MCP-7c3aed?style=flat-square)](#v04-cross-platform-tail-frame-chaining-cli--stdio-mcp--skill-2060s-films)
 [![v0.3 GVHMR + FootLock](https://img.shields.io/badge/v0.3-GVHMR_+_FootLock-059669?style=flat-square)](#v03-world-grounded-gvhmr--foot-contact-lock-mac--linux--free-colab)
 [![v0.2 3D SMPL](https://img.shields.io/badge/v0.2-3D_SMPL_+_Blender_360°-dc2626?style=flat-square)](#v02-real-video--3d-smpl--360-fpv-orbit)
@@ -23,6 +24,47 @@ Supported platforms are macOS and Linux. Windows is not supported.
 *v0.4: Anchor Act 1 (`0–5.3s`) with GVHMR + FootLock 3D white-model choreography → chain Act 2..N (`>21s`) via local FFmpeg tail-frame anchoring + seam-MAE verification on **Google Flow** or **Muse** — cross-platform MIT (`macOS / Linux`).*
 
 </div>
+
+---
+
+## v0.5: Commercial Showcase Kit (Director Skill + 720° Green-Screen Bank + Kinetic End-Cards)
+
+**MotionLock v0.5** expands beyond martial-arts choreography into a full-stack commercial & product showcase toolkit (`tools/` + `skills/director-prompt-core/`):
+
+- **Hybrid Production Routing (`skills/director-prompt-core/SKILL.md`)**:
+  - **Complex locomotion / combat / sports** → MotionLock v0.3/v0.4 **3D GVHMR white-model + tail-frame chain**.
+  - **Frozen/posed 360°/720° product showcase or outfit/colorway swap** → **Pure chroma-green (`#00B140`) 720° orbital frame-bank** + Canvas compositing.
+  - Enforces Director's Read, Shot Table geometry, literal non-figurative direction, moderation pre-screening, and orbital anti-traps (`references/direction-traps.json`: ban negative `"no turntable"` wording that spawns black discs; enforce `"Bullet-time 720° orbital camera"` with `>=12%` sole margin; lock gaze past nose tip to prevent `"Mona Lisa"` side-eye lens tracking).
+- **Chroma-Green (`#00B140`) 720° Orbital Frame-Bank & 180° Peak-Velocity Swap (`tools/greenscreen_framebank.py`)**:
+  - Uses green-excess keying (`G - max(R, B)`) + luma-preserving despill — cleanly preserves fine dark hair strands, pure white lace, **and** pale yellow highlights while eliminating `#00B140` backdrop (`alpha=0`).
+  - Indexes any orbital clip into a 1°-precision transparent RGBA frame-bank (`deg_000..719.png` + `manifest.json`) with optional blink-frame interpolation, plus `swap-compose` for hiding outfit/colorway swaps strictly at the **180° pure-back peak-velocity motion-blur frame**.
+- **Anti-PPT Kinetic Title & Swatch-Sweep Compositor (`tools/motion_title_card.py`)**:
+  - Headless Chromium HTML5 Canvas 2D RGBA renderer + FFmpeg exact A/V sync (`-c:a copy`, zero desktop focus steal).
+  - Presets: `mask-reveal` (`#005` + `#022`), `impact-slam` (`#024` + `#022`), `lower-third`, and `swatch-sweep` (pinked fabric swatch cards driven by a smooth **Fast → Slow Continuous Drift (never `0 px/s`) → Fast** curve with dynamic rotation, S-curve exit, and directional motion blur). Subtle alive hold-drift is enabled by default across title presets (`--no-alive-drift` to disable).
+
+### Quick Start (v0.5)
+
+```bash
+# 1. Verify chroma-green hair/white/yellow/sole keyer self-test
+python3 tools/greenscreen_framebank.py self-test --outdir out/gs_qa
+
+# 2. Extract a 1°-indexed 720° transparent RGBA frame-bank from a #00B140 orbital clip
+python3 tools/greenscreen_framebank.py extract \
+  --input orbital_green.mp4 --outdir out/bank_01 --degrees 720
+
+# 3. Composite kinetic end-card or flying fabric swatch-sweep onto any MP4
+python3 tools/motion_title_card.py \
+  --input ad_master.mp4 --output ad_final.mp4 \
+  --preset impact-slam --headline "It's ME!" --subline "OWN THE NIGHT" --position top
+
+# 4. Run v0.5 unit & FFmpeg integration tests
+python3 -m pytest -v tools/test_showcase_kit.py
+```
+
+### Credits & Attribution (v0.5)
+- Directing discipline & trap tables distilled from [Emily2040/seedance-2.0](https://github.com/Emily2040/seedance-2.0) (MIT License, see `skills/director-prompt-core/references/LICENSE`).
+- Kinetic title easing/timing specs (`#005`, `#022`, `#024`) ported from [showheyohtaki/motion-prompt](https://github.com/showheyohtaki/motion-prompt) (MIT License).
+- 720° chroma-green orbital frame-bank, anti-turntable positive camera phrasing, anti-side-eye gaze lock, 180° peak-velocity swap, and non-zero mid-drift swatch curve inspired by [@XinWEN2001](https://x.com/XinWEN2001/status/2128344668639490190)'s public AI workflow breakdown.
 
 ---
 
