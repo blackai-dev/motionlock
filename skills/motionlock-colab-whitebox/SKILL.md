@@ -32,18 +32,27 @@ Run inside **Google Colab's built-in Antigravity CLI (`agy`)** on a free or paid
    - Check paths explicitly named by the user first, then check `/content/drive/MyDrive/motionlock/` and `/content/`.
    - If either file is missing, stop immediately and tell the user the exact path to upload or mount in Google Drive.
 
-### Step 2: Clean Source Clip (Black-Frame & Duration Check)
+### Step 2: Clean & Normalize Source Clip (Black-Frame, Trim, & 24fps Normalization)
 1. Inspect input video resolution, fps, duration, and detect black/fade frames that can collapse SMPL tracking:
    ```bash
    ffprobe -v error -show_entries format=duration -show_entries stream=width,height,r_frame_rate -of default=nw=1 "$INPUT_VIDEO"
    ffmpeg -i "$INPUT_VIDEO" -vf "blackdetect=d=0.05:pix_th=0.10" -an -f null - 2>&1 | grep blackdetect || true
    ```
-2. If black frames exist at the start/end, or if the user specified a trim window (recommended 3–8 seconds for Act 1 anchor choreography), slice a clean H.264 clip first:
-   ```bash
-   ffmpeg -y -v error -ss "$START_SEC" -to "$END_SEC" -i "$INPUT_VIDEO" \
-     -c:v libx264 -crf 18 -pix_fmt yuv420p -an /content/input_clip_clean.mp4
-   ```
-   Otherwise copy/point `CLEAN_VIDEO="$INPUT_VIDEO"`.
+2. Always normalize the source clip to a clean 24fps H.264 MP4 before GVHMR extraction so extraction, foot-contact velocity timing (`FPS=24`), and 24fps white-model encoding stay in sync (preventing slow-motion drift on 30fps/60fps inputs). Include the clip stem and trim bounds in the filename so distinct runs/trims never collide:
+   - **With trim** (when black frames exist at the start/end, or when the user specifies a window — recommended 3–8s for Act 1 anchor choreography):
+     ```bash
+     CLIP_STEM="$(basename "$INPUT_VIDEO" | sed 's/\.[^.]*$//')"
+     CLEAN_VIDEO="/content/${CLIP_STEM}_clean_${START_SEC//./p}_${END_SEC//./p}_24fps.mp4"
+     ffmpeg -y -v error -ss "$START_SEC" -to "$END_SEC" -i "$INPUT_VIDEO" \
+       -vf "fps=24" -c:v libx264 -crf 18 -pix_fmt yuv420p -an "$CLEAN_VIDEO"
+     ```
+   - **Without trim**:
+     ```bash
+     CLIP_STEM="$(basename "$INPUT_VIDEO" | sed 's/\.[^.]*$//')"
+     CLEAN_VIDEO="/content/${CLIP_STEM}_clean_full_24fps.mp4"
+     ffmpeg -y -v error -i "$INPUT_VIDEO" \
+       -vf "fps=24" -c:v libx264 -crf 18 -pix_fmt yuv420p -an "$CLEAN_VIDEO"
+     ```
 
 ### Step 3: World-Grounded GVHMR Extraction + Foot-Contact Lock
 Run MotionLock's MIT GVHMR wrapper (uses a pure-PyTorch `pytorch3d.transforms` shim — zero C++ compilation):
@@ -74,7 +83,7 @@ Verify `/content/smpl_motion_gvhmr.npz` exists and inspect its frame count befor
    ```
 2. **Spot-check 3 keyframes first** (saves GPU minutes if framing or camera orbit needs tweaking):
    ```bash
-   mkdir -p /content/frames_qa
+   rm -rf /content/frames_qa && mkdir -p /content/frames_qa
    SMPL_NPZ="/content/smpl_motion_gvhmr.npz" \
    OUT_DIR="/content/frames_qa" \
    RES_W=1280 RES_H=720 RENDER_SAMPLES=16 \
@@ -85,17 +94,18 @@ Verify `/content/smpl_motion_gvhmr.npz` exists and inspect its frame count befor
 3. Visually inspect the rendered QA PNGs (check ground alignment, sword clearance, and full-body framing) before kicking off the full sequence.
 
 ### Step 5: Full Cycles GPU Render + Encode Whitebox MP4 + Contact Sheet
-1. Render all frames:
+1. Render all frames into a clean per-run directory (avoiding leftover trailing PNGs from longer prior renders):
    ```bash
-   mkdir -p /content/frames_hd
+   FRAMES_DIR="/content/frames_hd_${CLIP_STEM:-run}"
+   rm -rf "$FRAMES_DIR" && mkdir -p "$FRAMES_DIR"
    SMPL_NPZ="/content/smpl_motion_gvhmr.npz" \
-   OUT_DIR="/content/frames_hd" \
+   OUT_DIR="$FRAMES_DIR" \
    RES_W=1280 RES_H=720 RENDER_SAMPLES=24 \
    "$BLENDER_BIN" --background --python-exit-code 1 --python /content/motionlock/smpl_3d/blender_smpl_fpv.py
    ```
 2. Encode muted 24fps H.264 white-model MP4 (matching MotionLock v0.3/v0.4 anchor expectations):
    ```bash
-   ffmpeg -y -v error -framerate 24 -i /content/frames_hd/frame_%04d.png \
+   ffmpeg -y -v error -framerate 24 -i "$FRAMES_DIR/frame_%04d.png" \
      -c:v libx264 -crf 17 -pix_fmt yuv420p -movflags +faststart -an \
      /content/motionlock_whitebox_360.mp4
    ```
