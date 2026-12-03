@@ -80,7 +80,7 @@ python3 /content/motionlock/smpl_3d/colab_extract_gvhmr.py
   fi
   ```
 - Verify `/content/smpl_motion_gvhmr.npz` exists and inspect its frame count before rendering.
-- **`.npz`-only fast exit**: If the user only needs the extracted 3D motion (to download from Drive and render locally on a faster desktop GPU), stop here and report `$DRIVE_OUT/smpl_motion_gvhmr.npz`.
+- **`.npz`-only fast exit**: If the user only needs the extracted 3D motion (to download and render locally on a faster desktop GPU), stop here and report `$DRIVE_OUT/smpl_motion_gvhmr.npz` if the Drive copy succeeded, or `/content/smpl_motion_gvhmr.npz` when Drive is not mounted.
 
 ### Step 4: Headless Blender 4.2 Setup + Fast Keyframe QA
 1. Install Blender 4.2.10 headless (skipped if already extracted):
