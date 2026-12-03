@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "purpose": "Figurative expressions that video models render literally or drop, and freeze phrases that render people as mannequins. Used by tests/test_front_page_clips.py to keep shipped prompts literal and alive; see references/direct-for-the-model.md.",
+  "traps": {
+    "en": [
+      "his face fell",
+      "her face fell",
+      "the smile goes",
+      "the smile went",
+      "a look that could",
+      "like someone",
+      "as if",
+      "his face darkens",
+      "her face darkens",
+      "the air freezes",
+      "time stands still",
+      "nothing else in the frame moves",
+      "stay still for the whole shot",
+      "does not move",
+      "nobody moves"
+    ],
+    "zh": [
+      "脸沉下来",
+      "脸色难看",
+      "脸色一变",
+      "脸色一沉",
+      "目光如刀",
+      "心里一紧",
+      "空气凝固",
+      "仿佛",
+      "好像在",
+      "不再动",
+      "说完不动",
+      "都不动",
+      "没有人动"
+    ],
+    "ja": [
+      "顔が曇る",
+      "顔が曇り",
+      "目が泳ぐ",
+      "空気が凍る",
+      "まるで",
+      "のように見える",
+      "動かない"
+    ],
+    "ko": [
+      "얼굴이 어두워",
+      "표정이 무너",
+      "분위기가 얼어",
+      "마치 ",
+      "처럼 보인다",
+      "움직이지 않는다"
+    ],
+    "ru": [
+      "лицо потемнело",
+      "лицо вытянулось",
+      "воздух застыл",
+      "как будто",
+      "словно",
+      "не двигается",
+      "никто не двигается"
+    ]
+  },
+  "orbital_negative_traps": {
+    "purpose": "Negative words in orbital/bullet-time prompts accidentally summon black turntables or Mona Lisa eye-tracking. Always rewrite as positive camera & gaze geometry.",
+    "en": [
+      "turntable",
+      "rotating base",
+      "rotating pedestal",
+      "invisible turntable",
+      "no black disc",
+      "do not show a pedestal",
+      "standing straight at attention"
+    ],
+    "zh": [
+      "旋转托盘",
+      "旋轉托盤",
+      "隐形转盘",
+      "隱形轉盤",
+      "旋转底座",
+      "旋轉底座",
+      "不要出现黑圆盘",
+      "不要出現黑圓盤",
+      "立正站军姿",
+      "立正站軍姿"
+    ]
+  },
+  "orbital_positive_locks": {
+    "camera_and_floor": "Bullet-time 720-degree orbital camera revolving smoothly clockwise for two full continuous rotations around the frozen posed subject; both feet planted directly on flat uniform chroma-green (#00B140) ground with at least 12% pure green margin below shoe soles.",
+    "gaze_lock": "Eyes and gaze strictly locked straight ahead past the tip of the subject's nose; never glance sideways at the lens or follow the camera—when head turns 40 degrees relative to lens, gaze turns 40 degrees with it; zero blinking throughout.",
+    "seam_hide": "Hide outfit, colorway, or clip swaps on the exact 180-degree pure-back frame at peak angular velocity (maximum directional shutter blur), never on slow front-facing frames."
+  }
+}

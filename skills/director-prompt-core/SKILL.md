@@ -1,0 +1,54 @@
+---
+name: director-prompt-core
+description: Distilled AI video directing discipline extracted from Emily2040/seedance-2.0 (MIT). Use before writing multi-shot commercial, narrative, or action video prompts (Muse, Seedance, Flow/Veo, Sora, Kling) to enforce story causality (Director's Read), spatial geometry (Shot Table), literal actor/prop direction (zero idiom traps), per-shot lock lines, and moderation pre-screening.
+---
+
+# Director Prompt Core (Seedance 2.0 Distilled Edition)
+
+> Distilled from [Emily2040/seedance-2.0](https://github.com/Emily2040/seedance-2.0) (MIT License — see `references/LICENSE`). Pair with `motionlock-chain` (3D motion lock + local FFmpeg tail-frame chaining) and `motion-prompt` (camera & kinetic title codes).
+
+## 5 Non-Negotiable Directing Gates
+
+### 1. Director's Read (Causality Before Visuals)
+Before drafting prompts, write 2 lines internally:
+- **Commercial / Non-narrative**: What is the single product proof + viewer takeaway? Cut every prop/beat that doesn't serve it (e.g., no random salad/oil in a sneaker or apple spot).
+- **Narrative**: What is the visible situation by shot 2, the turn, and who holds the final beat?
+See `references/directors-read.md` if scene intent feels muddy.
+
+### 2. Shot Table First (Prevent Teleporting & Spatial Drift)
+For any multi-act / multi-shot video (>1 shot), lay out a compact table BEFORE prose:
+`| Act | Time | Camera & Side | Subject Position & Action | Key Prop (Hand/Foot) | Lock Line (Light / Outfit / Footwear / Setting) |`
+Verify every crossing or spatial move happens on screen (no unexplained jump cuts). See `references/shot-table.md`.
+
+### 3. Direct for the Model (Literal, Alive, Never Figurative)
+- **No idioms/similes**: Never write `his face fell`, `air freezes`, `like someone`, `臉色一沉`, `空氣凝固`. Write **plain feeling + 1 physical anchor** (e.g., `focused, jaw clenched, eyes locked on the rim`). Check `references/direction-traps.json`.
+- **Never freeze the world**: Never write `nobody moves`, `time stands still`, `都不動`. Describe living idle motion (mist drifting, chain-link fence vibrating, chest heaving, jersey rippling).
+- **One primary action per shot**: Don't cram 4 actions into 6 seconds; give 1–2 crisp continuous kinetic moves.
+- **Prop work = hand/foot contact**: Write the exact hand/foot interaction (`right palm snaps the worn leather ball across his knees`, `carbon-fiber forefoot plants hard on damp concrete`).
+- **No involuntary accidents as endpoints**: Don't prompt `slips`, `drops by accident`, `coat catches in door` — video models stage accidents as deliberate acts.
+- **Color is physical light, not mood**: Write `warm amber sodium floodlight + cool cyan rim light`, not `dramatic atmosphere`.
+
+### 4. Per-Shot Lock Line (Mandatory Closer)
+Video models forget lighting, wardrobe, shoes, and geography across acts. Close EVERY act prompt with a compact **Lock Line** restating:
+1. Exact lighting sources & color temperature
+2. Exact subject identity, outfit, and hero product details (e.g., black-red carbon sneaker + white/silver air-cushion sole)
+3. Exact spatial location & camera side
+
+### 5. Moderation Pre-Screen
+Before sending to Muse / Flow / Seedance, scan for trigger words (weapons, injuries, real celebrity likeness, third-party trademarks like Nike/Jordan/Adidas). Rewrite benign drama cleanly without trigger terms; never use trademarked logos. See `references/moderation-prescreen.md`.
+
+### 6. Hybrid Routing & Orbital Showcase Discipline (4 Production Upgrades)
+- **Route by motion physics**:
+  - **Complex locomotion / combat / sports** (jumps, footwork, camera-body coupling) → **MotionLock 3D white-model** (`motionlock-chain`).
+  - **Frozen/posed product 360°/720° showcase or outfit/colorway swap** → **Pure Chroma-Green (`#00B140`) 720° orbital video → 1°-indexed transparent RGBA frame-bank** (`tools/greenscreen_framebank.py`) + Canvas/Remotion compositing.
+- **Zero negative `"turntable"` words**: Never prompt `invisible turntable / no black disc / 旋轉托盤` — models ignore negation and draw a black pedestal that clips shoe soles. Prompt positive camera physics: `Bullet-time 720° orbital camera revolving clockwise around frozen posed subject on flat uniform chroma-green (#00B140) floor, >=12% pure green margin below soles`.
+- **Anti-"Mona Lisa" orbital eye-lock**: During orbital/bullet-time shots, explicitly lock: `eyes and gaze strictly fixed straight ahead past nose tip; head turns 40° -> gaze turns 40° with it; never side-eye the lens; zero blinking`.
+- **180° peak-velocity seam hide**: Hide outfit/product swaps strictly on the **180° pure-back frame at peak angular velocity** (max directional motion blur), never on slow front-facing frames.
+- **Anti-PPT kinetic curve (Never zero velocity mid-hold)**: Overlay cards/titles in `tools/motion_title_card.py` must follow **Fast entry → Slow continuous drift (never dead-stop at `0 px/s`) → Fast exit** (`--preset swatch-sweep` for flying swatch/product cards; built-in subtle breathing drift on `mask-reveal` & `impact-slam`).
+
+## Reference Files (Load Only When Needed)
+- `references/direct-for-the-model.md` — Full 10-rule literal directing handbook
+- `references/direction-traps.json` — Multilingual banned figurative/freeze & orbital negative traps
+- `references/shot-table.md` — Geometry & blocking table format
+- `references/directors-read.md` — Narrative vs non-narrative intention gate
+- `references/moderation-prescreen.md` — Pre-generation safety wording filter

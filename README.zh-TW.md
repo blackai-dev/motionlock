@@ -11,6 +11,7 @@
 [English README](README.md) · [提示詞範本 (PROMPTS.md)](PROMPTS.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-16a34a?style=flat-square)](LICENSE)
+[![v0.5 商業廣告全套工具包](https://img.shields.io/badge/v0.5-商業廣告全套工具包-ea580c?style=flat-square)](#v05商業廣告全套工具包導演-skill--720-綠幕幀庫--防-ppt-動效片尾)
 [![v0.4 21s+ 尾幀長片 + MCP](https://img.shields.io/badge/v0.4-21s+_尾幀長片_+_MCP-7c3aed?style=flat-square)](#v04跨平台本地-ffmpeg-真尾幀長片引擎cli--mcp--skill2060s-無縫短片)
 [![v0.3 GVHMR + FootLock](https://img.shields.io/badge/v0.3-GVHMR_+_FootLock-059669?style=flat-square)](#v03世界座標-gvhmr--地面校正--腳部鎖定mac--linux--免費-colab)
 [![v0.2 3D SMPL](https://img.shields.io/badge/v0.2-3D_SMPL_+_Blender_360°-dc2626?style=flat-square)](#v02固定機位實拍--3d-smpl-白模--360-繞鏡)
@@ -23,6 +24,47 @@
 *v0.4：先用 v0.3 GVHMR + FootLock 3D 白模把第 1 幕（`0–5.3s`）物理定錨，再用本地 `ffmpeg` 尾幀接續＋接縫 RGB MAE 檢驗與 Contact Sheet 驗片，在 **Google Flow** 與 **Muse** 上實測串出 `>21 秒` 連貫短片（Mac / Linux 純 MIT）。*
 
 </div>
+
+---
+
+## v0.5：商業廣告全套工具包（導演 Skill + 720° 綠幕幀庫 + 防 PPT 動效片尾）
+
+**MotionLock v0.5** 把流程從武俠長片正式擴展到商業廣告與產品展示全棧工作流（`tools/` + `skills/director-prompt-core/`）：
+
+- **雙路線製作分工＋導演防坑 Skill（`skills/director-prompt-core/SKILL.md`）**：
+  - **大動作／體育／武打** → MotionLock v0.3/v0.4 **3D GVHMR 白模＋尾幀長片串接**。
+  - **360°/720° 產品秀／換裝變色** → **純綠幕（`#00B140`）720° 繞鏡透明幀庫**＋程式動效合成。
+  - 內建分鏡幾何表、直白物理動作指令、合規預檢，以及繞鏡專屬避坑庫（`references/direction-traps.json`：禁寫負面詞「不要轉盤」避免招出黑圓盤切鞋底，改正向 `Bullet-time 720° orbital camera`＋鞋底留 `>=12%` 純綠邊距；鎖死視線朝鼻尖正前方防止「蒙娜麗莎斜眼追鏡頭」）。
+- **純綠幕（`#00B140`）720° 幀庫＋180° 高速無縫換裝（`tools/greenscreen_framebank.py`）**：
+  - 採綠通道超量法（`G - max(R, B)`）＋保亮溢綠消除，同步保住細髮絲、純白衣領與**淺黃色系**（`#F6E27F`），背景精準清零。
+  - 將繞鏡影片轉成每 `1°` 一張透明 PNG 幀庫（`deg_000..719.png`＋`manifest.json`），支援眨眼幀補幀；內建 `swap-compose` 把換裝點精準藏在 **180° 純背面角速度峰值＋快門動態模糊幀**。
+- **防 PPT 動態字卡與色卡掃入合成器（`tools/motion_title_card.py`）**：
+  - 無頭 Chromium HTML5 Canvas 2D 透明算圖＋FFmpeg 零音畫飄移合成（`-c:a copy`，不搶桌面焦點）。
+  - 支援 `mask-reveal`（`#005` + `#022`）、`impact-slam`（`#024` + `#022`）、`lower-third` 與全新 `swatch-sweep`（鋸齒邊布料色卡採 **快進場 → 緩漂自轉永不歸零 → S 型加速甩出**＋動態模糊殘影）；既有片尾字卡亦預設開啟停留期微漂移（可用 `--no-alive-drift` 關閉）。
+
+### 快速上手（v0.5）
+
+```bash
+# 1. 跑綠幕精摳自測（驗證細髮絲／純白／淺黃／鞋底保留度）
+python3 tools/greenscreen_framebank.py self-test --outdir out/gs_qa
+
+# 2. 從 #00B140 繞鏡片抽出 720° 每 1° 透明 RGBA 幀庫
+python3 tools/greenscreen_framebank.py extract \
+  --input orbital_green.mp4 --outdir out/bank_01 --degrees 720
+
+# 3. 合成商業撞擊片尾或三張布料色卡掃入
+python3 tools/motion_title_card.py \
+  --input ad_master.mp4 --output ad_final.mp4 \
+  --preset impact-slam --headline "It's ME!" --subline "OWN THE NIGHT" --position top
+
+# 4. 跑 v0.5 單元與 FFmpeg 整合測試
+python3 -m pytest -v tools/test_showcase_kit.py
+```
+
+### 致謝與授權出處（v0.5）
+- 導演分鏡規則與避坑詞庫精簡自 [Emily2040/seedance-2.0](https://github.com/Emily2040/seedance-2.0)（MIT 授權，見 `skills/director-prompt-core/references/LICENSE`）。
+- 片尾字卡與掃光緩動曲線（`#005`、`#022`、`#024`）移植自 [showheyohtaki/motion-prompt](https://github.com/showheyohtaki/motion-prompt)（MIT 授權）。
+- 720° 純綠幕幀庫、禁負面詞轉盤、防斜眼視線鎖定、180° 背面高速無縫換裝與中段永不歸零緩漂色卡曲線，靈感來自 [@XinWEN2001](https://x.com/XinWEN2001/status/2128344668639490190) 的公開工作流拆解。
 
 ---
 
