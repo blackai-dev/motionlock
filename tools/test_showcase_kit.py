@@ -169,7 +169,9 @@ def test_plan_swap_schedule_always_hits_180_seam_on_coarse_fps():
 
 
 def test_probe_video_accounts_for_90deg_rotation_metadata(tmp_path: Path):
-    # Encode a 160x96 clip then remux with 90° rotate metadata (works on FFmpeg 4.x–7.x) -> display size 96x160
+    # Encode a 160x96 clip tagged with 90° rotation metadata -> decoded display size must be 96x160.
+    # FFmpeg 5+ removed writing Display Matrix from `-metadata:s:v:0 rotate=90` (needs `-display_rotation:v:0`),
+    # whereas FFmpeg 4.x uses `-c copy -metadata:s:v:0 rotate=90`. Try modern flag first, then legacy fallback.
     base_mp4 = tmp_path / "base.mp4"
     rot_mp4 = tmp_path / "rotated.mp4"
     subprocess.run(
@@ -181,16 +183,28 @@ def test_probe_video_accounts_for_90deg_rotation_metadata(tmp_path: Path):
         ],
         check=True,
     )
-    subprocess.run(
+    modern = subprocess.run(
         [
             "ffmpeg", "-y", "-v", "error",
+            "-display_rotation:v:0", "90",
             "-i", str(base_mp4),
             "-c", "copy",
-            "-metadata:s:v:0", "rotate=90",
             str(rot_mp4),
         ],
-        check=True,
+        capture_output=True,
+        text=True,
     )
+    if modern.returncode != 0:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-i", str(base_mp4),
+                "-c", "copy",
+                "-metadata:s:v:0", "rotate=90",
+                str(rot_mp4),
+            ],
+            check=True,
+        )
     meta_gs = gs.probe_video(rot_mp4)
     meta_mtc = mtc.probe_video(rot_mp4)
     assert (meta_gs["width"], meta_gs["height"]) == (96, 160)
