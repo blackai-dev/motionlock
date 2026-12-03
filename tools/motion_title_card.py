@@ -18,6 +18,7 @@ import argparse
 import base64
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -276,10 +277,19 @@ function renderMaskReveal(k, w, h, u, cfg) {
 function renderImpactSlam(k, w, h, u, cfg) {
   // Port of Motion Prompt #024 (Impact shake) + #022 (Light sweep)
   const scale = h / 720;
+  const dur = cfg.duration;
+  const doExit = !cfg.hold_end;
+  const exitStart = Math.max(1.65, dur - 0.55);
+  const exitEnd = Math.max(exitStart + 0.30, dur - 0.10);
+  const exitP = doExit ? eIn(P(u, exitStart, exitEnd)) : 0;
+  const exitAlpha = 1 - exitP;
+
   const tI = 0.42;
   const tau = u - tI;
   const scrimIn = eOut(P(u, 0.0, 0.35));
-  drawScrim(k, w, h, scrimIn * cfg.scrim, 'center');
+  const scrimOut = doExit ? (1 - eIn(P(u, exitStart + 0.08, exitEnd))) : 1;
+  drawScrim(k, w, h, scrimIn * scrimOut * cfg.scrim, 'center');
+  if (exitAlpha <= 0.002) return;
 
   // Frame impact shake (#024: 1.1s decaying oscillation)
   let dx = 0, dy = 0, rot = 0;
@@ -295,10 +305,13 @@ function renderImpactSlam(k, w, h, u, cfg) {
   const postSettle = Math.max(0, tau - 0.35);
   const aliveDy = cfg.alive_drift ? (-4.5 * scale * postSettle) : 0;
   const aliveSc = cfg.alive_drift ? (1 + 0.011 * Math.min(postSettle, 2.5)) : 1;
+  const exitDy = doExit ? (-38 * scale * exitP) : 0;
+  const exitSc = doExit ? (1 - 0.06 * exitP) : 1;
 
   k.save();
-  k.translate(w / 2 + dx, h / 2 + dy + aliveDy);
-  k.scale(aliveSc, aliveSc);
+  k.globalAlpha = exitAlpha;
+  k.translate(w / 2 + dx, h / 2 + dy + aliveDy + exitDy);
+  k.scale(aliveSc * exitSc, aliveSc * exitSc);
   k.rotate(rot);
   k.translate(-w / 2, -h / 2);
 
@@ -599,13 +612,30 @@ window.renderFrame = function(u, cfg) {
 """
 
 
+def _extract_stream_rotation(stream: dict) -> int:
+    for sd in stream.get("side_data_list") or []:
+        rot = sd.get("rotation")
+        if rot is not None:
+            try:
+                return int(round(float(rot)))
+            except (TypeError, ValueError):
+                pass
+    tags = stream.get("tags") or {}
+    if "rotate" in tags:
+        try:
+            return int(round(float(tags["rotate"])))
+        except (TypeError, ValueError):
+            pass
+    return 0
+
+
 def probe_video(path: Path) -> dict:
     cmd = [
         "ffprobe",
         "-v", "error",
         "-select_streams", "v:0",
-        "-show_entries", "stream=width,height,r_frame_rate,nb_frames,duration",
-        "-show_entries", "format=duration",
+        "-show_streams",
+        "-show_format",
         "-of", "json",
         str(path),
     ]
@@ -615,11 +645,17 @@ def probe_video(path: Path) -> dict:
     num, den = stream["r_frame_rate"].split("/")
     fps = float(num) / float(den)
     duration = float(data["format"]["duration"])
+    width = int(stream["width"])
+    height = int(stream["height"])
+    rotation = _extract_stream_rotation(stream)
+    if abs(rotation) % 180 == 90:
+        width, height = height, width
     return {
-        "width": int(stream["width"]),
-        "height": int(stream["height"]),
+        "width": width,
+        "height": height,
         "fps": fps,
         "duration": duration,
+        "rotation": rotation,
     }
 
 
@@ -691,6 +727,10 @@ def composite_video(
         f"[1:v]setpts=PTS-STARTPTS+{start_sec:.6f}/TB[ov];"
         f"[0:v][ov]overlay=0:0:enable='between(t,{start_sec:.6f},{end_sec:.6f})':eof_action=pass:shortest=0[vout]"
     )
+    output_video.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{output_video.stem}_", suffix=".mp4", dir=str(output_video.parent))
+    os.close(fd)
+    tmp_out = Path(tmp_name)
     cmd = [
         "ffmpeg", "-y",
         "-i", str(input_video),
@@ -705,9 +745,14 @@ def composite_video(
         "-pix_fmt", "yuv420p",
         "-c:a", "copy",
         "-movflags", "+faststart",
-        str(output_video),
+        str(tmp_out),
     ]
-    subprocess.run(cmd, check=True)
+    try:
+        subprocess.run(cmd, check=True)
+        os.replace(tmp_out, output_video)
+    except Exception:
+        tmp_out.unlink(missing_ok=True)
+        raise
 
 
 def main() -> int:

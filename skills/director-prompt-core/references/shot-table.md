@@ -68,8 +68,9 @@ audio for that shot, then the lock line: light, each principal's identity,
 position and facing, and the camera's side, in the same words as row one.
 Nothing appears in the prose that is not in the table, and nothing in the
 table is missing from the prose. The block rules and the lock line are in
-[direct-for-the-model](direct-for-the-model.md); the block order and the ladder
-are in [multishot-grammar](multishot-grammar.md).
+[direct-for-the-model](direct-for-the-model.md); follow the block order above
+(camera/cut → action & expression → movement → audio → lock line), and split
+into two generations whenever the shot count becomes ambitious for one clip.
 
 ## 5. Deliver the table with the prompt
 
@@ -93,10 +94,9 @@ other wall. Write to the middle column.
 | Delivery | Only adjectives: overplayed | "Flat": a dead face | Voice, eyes, and what the face does after the last word |
 | Shot count | Too many: lines and cuts garble (official) | Trimmed to fit a number: the story's shot is cut | The ladder ranks risk and never edits the table; when it says Ambitious, split into two generations |
 
-## 7. The lint
+## 7. Manual Pre-Delivery Check
 
-`scripts/shot_table_check.py` reads every shot block of a storyboard prompt
-and fails on a block without a camera side, a block without a light
-statement, or a trap phrase from `data/direction-traps.json`. Run it on a
-prompt of your own with `--text path`. It checks presence, not judgement: a
-passing prompt can still be wrong, and a paper render is still owed.
+Before sending a multi-shot prompt, audit every shot block manually against
+`references/direction-traps.json` and verify that each block states a camera
+side, a repeated lighting statement, and a complete lock line. Checking
+presence catches omissions, not judgement — a paper render is still owed.

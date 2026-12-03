@@ -13,30 +13,26 @@ never a verdict about the platform.
 ## Boundary
 
 This screen clarifies benign scenes so they are not refused for their wording.
-It does not disguise prohibited content, and it is not a bypass list. The rule
-from [seedance-filter](../skills/seedance-filter/SKILL.md) holds unchanged: assess
-the underlying request; if it is prohibited, refuse plainly and offer a
-legitimate alternative only where one exists. Switching language, misspelling
-a cue word, or splitting it across sentences is evasion and is never done here.
-The craft below keeps the drama and removes the cue; it never keeps the cue and
-hides it.
+It does not disguise prohibited content, and it is not a bypass list. The
+baseline safety rule holds unchanged: assess the underlying request; if it is
+prohibited, refuse plainly and offer a legitimate alternative only where one
+exists. Switching language, misspelling a cue word, or splitting it across
+sentences is evasion and is never done here. The craft below keeps the drama
+and removes the cue; it never keeps the cue and hides it.
 
 ## When it runs
 
-- **Before delivery, on every route.** After the Director's Read and the
-  anti-slop pass, before the prompt is handed over. The fast lane runs it too.
-- **After a block.** The seedance-filter route runs it again against the actual
-  rejection information, rewrites once, and does not probe synonyms.
-- **On shipped prompts.** `scripts/moderation_prescreen.py` scans the example
-  cards and the front-page gallery data with the same cue lists; with
-  `--fail-on-high` it fails on a high-severity hit, and the unit tests run it
-  that way, so a refusable prompt cannot be published as an example.
+- **Before delivery, on every route.** Run this manual scan after the Director's
+  Read and literal-directing pass, before handing the prompt to Muse, Flow/Veo,
+  Seedance, Sora, or Kling.
+- **After a block.** Re-read the rejection message, apply one clean rewrite
+  using the cue table below, and do not probe synonyms.
 
 ## The cue classes
 
-The word lists live in `data/moderation-cues.json`, per class and per language
-(English, Chinese, Japanese, Korean, Russian). The classes, what they react to,
-and the craft that keeps the scene:
+Use this distilled cue table manually across English, Chinese, Japanese,
+Korean, and Russian prompts to spot words that automated classifiers often
+flag, along with the craft that preserves the scene:
 
 | Class | Severity | What reacts | Keep the scene by |
 |---|---|---|---|
@@ -47,7 +43,7 @@ and the craft that keeps the scene:
 | Institution | medium | named legal, police, medical or custodial settings and documents; signatures on named legal papers; uniforms | unnamed papers in an envelope or folder, a generic office at night, a corridor without signage; the power of the scene stays in who moves first, who looks up, who leaves |
 | Substance | medium | smoking, drunkenness, drugs, gambling as action | the empty glass, the ashtray already full, the deck of cards face down; the state shown by its trace |
 | Horror | medium | gore and the undead named as such | horror by absence: the chair that was empty, the second set of footsteps, the door that opens on its own, room tone dropping out |
-| Identity and symbols | high | real people, brands, logos, flags, currency, insignia | route to [seedance-copyright](../skills/seedance-copyright/SKILL.md); original characters, unbranded objects, no flags or notes in frame |
+| Identity and symbols | high | real people, brands, logos, flags, currency, insignia | use original characters, unbranded objects, and no third-party trademarks, flags, or currency notes in frame |
 
 Three medium hits stacked in one prompt behave like one high hit. Clip 03 of
 the first gallery draft is the record: a divorce agreement, a lawyer's office, a
@@ -100,14 +96,12 @@ Read what the surface actually returned. Some API surfaces distinguish a
 rejected input text from a rejected output video; a web surface usually shows a
 generic notice. An output rejection after a clean prompt is a different problem
 from an input rejection and is not solved by rewording. Rewrite once with the
-method above, record the change in the take log, and follow the user's
-remaining budget in [retake-protocol](retake-protocol.md). Repeated synonym
-attempts are evasion, not repair.
+method above, record the change in the take log, and respect the user's
+remaining retake budget. Repeated synonym attempts are evasion, not repair.
 
 ## What this screen cannot do
 
 It cannot see the classifier, so it cannot promise a pass, and it cannot prove
 that a hit was the cause of a refusal. It does not assess whether the underlying
-request is allowed; that assessment comes first, in the filter and copyright
-routes. It is a word-level check written from observed refusals, kept in one
-data file so the lists can be corrected as the record grows.
+request is allowed; that assessment comes first before writing any prompt. It is
+a manual word-level check distilled from observed refusals.

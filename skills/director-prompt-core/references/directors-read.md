@@ -1,6 +1,6 @@
 # Director's Read Contract
 
-This is the lightweight, canonical story-judgment contract. Load this Director's Read before prompt compilation on every route, including interview, fast, short, sequence, and continuation routes. Do not recreate it from memory. The larger [directing engine](directing-engine.md) may deepen the camera, light, voice, and staging choices afterward, but it never replaces this gate.
+This is the lightweight, canonical story-judgment contract. Load this Director's Read before prompt compilation on every route, including interview, fast, short, sequence, and continuation routes. Do not recreate it from memory. Pair it with [shot-table](shot-table.md) and [direct-for-the-model](direct-for-the-model.md) to deepen camera, light, voice, and staging choices afterward, without ever replacing this gate.
 
 The read is internal planning only. It may appear in a production brief or agent handoff when useful, but its labels and abstractions do not belong in the final generation prompt. The final prompt receives only visible or audible carriers.
 

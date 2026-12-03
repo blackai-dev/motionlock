@@ -16,7 +16,7 @@ Before drafting prompts, write 2 lines internally:
 See `references/directors-read.md` if scene intent feels muddy.
 
 ### 2. Shot Table First (Prevent Teleporting & Spatial Drift)
-For any multi-act / multi-shot video (>1 cut), lay out a compact table BEFORE prose:
+For any multi-act / multi-shot video (>1 shot), lay out a compact table BEFORE prose:
 `| Act | Time | Camera & Side | Subject Position & Action | Key Prop (Hand/Foot) | Lock Line (Light / Outfit / Footwear / Setting) |`
 Verify every crossing or spatial move happens on screen (no unexplained jump cuts). See `references/shot-table.md`.
 

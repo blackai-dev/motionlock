@@ -15,14 +15,37 @@ Implements the hybrid showcase pipeline:
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 import json
 import math
+import os
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from typing import Iterator
 
 import numpy as np
 from PIL import Image, ImageDraw
+
+
+def _extract_stream_rotation(stream: dict) -> int:
+    """Extract display rotation degrees from ffprobe stream metadata (tags or side_data_list)."""
+    for sd in stream.get("side_data_list") or []:
+        rot = sd.get("rotation")
+        if rot is not None:
+            try:
+                return int(round(float(rot)))
+            except (TypeError, ValueError):
+                pass
+    tags = stream.get("tags") or {}
+    if "rotate" in tags:
+        try:
+            return int(round(float(tags["rotate"])))
+        except (TypeError, ValueError):
+            pass
+    return 0
 
 
 def probe_video(path: Path) -> dict:
@@ -30,8 +53,8 @@ def probe_video(path: Path) -> dict:
         "ffprobe",
         "-v", "error",
         "-select_streams", "v:0",
-        "-show_entries", "stream=width,height,r_frame_rate,nb_frames",
-        "-show_entries", "format=duration",
+        "-show_streams",
+        "-show_format",
         "-of", "json",
         str(path),
     ]
@@ -39,15 +62,23 @@ def probe_video(path: Path) -> dict:
     st = data["streams"][0]
     num, den = st["r_frame_rate"].split("/")
     fps = float(num) / float(den)
+    width = int(st["width"])
+    height = int(st["height"])
+    rotation = _extract_stream_rotation(st)
+    # FFmpeg autorotates decoded frames by default for 90/270° displaymatrix clips.
+    if abs(rotation) % 180 == 90:
+        width, height = height, width
     return {
-        "width": int(st["width"]),
-        "height": int(st["height"]),
+        "width": width,
+        "height": height,
         "fps": fps,
         "duration": float(data["format"]["duration"]),
+        "rotation": rotation,
     }
 
 
-def read_video_rgb_frames(path: Path, width: int, height: int) -> list[np.ndarray]:
+def iter_video_rgb_frames(path: Path, width: int, height: int) -> Iterator[np.ndarray]:
+    """Stream decoded RGB24 frames one at a time from FFmpeg without buffering the whole video."""
     cmd = [
         "ffmpeg", "-v", "error",
         "-i", str(path),
@@ -55,11 +86,24 @@ def read_video_rgb_frames(path: Path, width: int, height: int) -> list[np.ndarra
         "-pix_fmt", "rgb24",
         "-",
     ]
-    raw = subprocess.check_output(cmd)
     frame_bytes = width * height * 3
-    n = len(raw) // frame_bytes
-    arr = np.frombuffer(raw[: n * frame_bytes], dtype=np.uint8).reshape((n, height, width, 3))
-    return [arr[i].copy() for i in range(n)]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+    assert proc.stdout is not None
+    try:
+        while True:
+            buf = proc.stdout.read(frame_bytes)
+            if len(buf) < frame_bytes:
+                break
+            yield np.frombuffer(buf, dtype=np.uint8).reshape((height, width, 3)).copy()
+    finally:
+        proc.stdout.close()
+        rc = proc.wait()
+    if rc != 0:
+        raise RuntimeError(f"FFmpeg decode failed with code {rc} for {path}")
+
+
+def read_video_rgb_frames(path: Path, width: int, height: int) -> list[np.ndarray]:
+    return list(iter_video_rgb_frames(path, width, height))
 
 
 def chroma_key_despill_rgba(
@@ -154,70 +198,153 @@ def extract_bank(
     save_all_degrees: bool = True,
 ) -> dict:
     meta = probe_video(input_video)
-    frames = read_video_rgb_frames(input_video, meta["width"], meta["height"])
-    if not frames:
-        raise RuntimeError(f"No frames decoded from {input_video}")
-
-    if drop_frames:
-        frames = interpolate_dropped_frames(frames, drop_frames)
-
+    width, height = meta["width"], meta["height"]
+    drops = set(drop_frames or ())
     sf = max(0, start_frame)
-    ef = len(frames) - 1 if end_frame is None else min(len(frames) - 1, end_frame)
-    usable = frames[sf : ef + 1]
-    if len(usable) < 2:
-        raise RuntimeError("Need at least 2 usable frames to build an orbital frame-bank.")
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    rgba_frames = [
-        chroma_key_despill_rgba(f, key_low=key_low, key_high=key_high, despill_strength=despill)
-        for f in usable
-    ]
+    # Stream frames into staged PNGs on disk so 4K/high-fps clips never hold full RGB + RGBA arrays in RAM.
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}_stage_", dir=str(out_dir.parent)))
+    src_png_dir = stage_dir / "_src_rgba"
+    src_png_dir.mkdir(parents=True, exist_ok=True)
 
-    # Map each target integer degree [0..degrees-1] to nearest (or blended) source frame
-    n_src = len(rgba_frames)
-    saved_count = 0
-    deg_to_src: dict[str, int] = {}
+    try:
+        saved_src_paths: list[Path] = []
+        pending_drops: list[int] = []
+        last_good_rgb: np.ndarray | None = None
+        last_good_idx: int | None = None
 
-    if save_all_degrees:
-        for deg in range(degrees):
-            shifted = (deg + front_offset_deg) % degrees
-            src_pos = (shifted / float(degrees)) * (n_src - 1)
-            src_idx = int(round(src_pos))
-            deg_to_src[str(deg)] = src_idx
-            Image.fromarray(rgba_frames[src_idx], mode="RGBA").save(
-                out_dir / f"deg_{deg:03d}.png", compress_level=3
+        def _write_rgba(local_idx: int, rgb_frame: np.ndarray) -> None:
+            rgba = chroma_key_despill_rgba(
+                rgb_frame, key_low=key_low, key_high=key_high, despill_strength=despill
             )
-            saved_count += 1
-    else:
-        for idx, rgba in enumerate(rgba_frames):
-            deg = int(round((idx / float(n_src - 1)) * (degrees - 1)))
-            deg_to_src[str(deg)] = idx
-            Image.fromarray(rgba, mode="RGBA").save(
-                out_dir / f"src_{idx:04d}_deg_{deg:03d}.png", compress_level=3
-            )
-            saved_count += 1
+            p = src_png_dir / f"src_{local_idx:06d}.png"
+            Image.fromarray(rgba, mode="RGBA").save(p, compress_level=1)
+            while len(saved_src_paths) <= local_idx:
+                saved_src_paths.append(p)
+            saved_src_paths[local_idx] = p
 
-    manifest = {
-        "source_video": str(input_video.resolve()),
-        "width": meta["width"],
-        "height": meta["height"],
-        "fps": meta["fps"],
-        "source_frames_used": n_src,
-        "degrees": degrees,
-        "front_offset_deg": front_offset_deg,
-        "key_low": key_low,
-        "key_high": key_high,
-        "despill": despill,
-        "phase_anchors": {
-            "front_0": 0,
-            "back_swap_180": 180 % degrees,
-            "front_hero_360": 360 % degrees,
-            "back_swap_540": 540 % degrees,
-        },
-        "saved_pngs": saved_count,
-    }
-    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    return manifest
+        total_seen = 0
+        for orig_idx, rgb in enumerate(iter_video_rgb_frames(input_video, width, height)):
+            total_seen += 1
+            if orig_idx < sf:
+                if orig_idx not in drops:
+                    last_good_rgb = rgb
+                    last_good_idx = orig_idx
+                continue
+            if end_frame is not None and orig_idx > end_frame:
+                # If trailing frames inside the window were dropped, flush them using this next good frame.
+                if pending_drops and orig_idx not in drops:
+                    for drop_orig_idx in pending_drops:
+                        local_i = drop_orig_idx - sf
+                        if last_good_rgb is not None and last_good_idx is not None:
+                            w = (drop_orig_idx - last_good_idx) / float(orig_idx - last_good_idx)
+                            blended = np.clip(
+                                last_good_rgb.astype(np.float32) * (1.0 - w)
+                                + rgb.astype(np.float32) * w,
+                                0,
+                                255,
+                            ).astype(np.uint8)
+                            _write_rgba(local_i, blended)
+                        else:
+                            _write_rgba(local_i, rgb)
+                    pending_drops.clear()
+                break
+
+            local_idx = orig_idx - sf
+            if orig_idx in drops:
+                pending_drops.append(orig_idx)
+                continue
+
+            if pending_drops:
+                for drop_orig_idx in pending_drops:
+                    drop_local = drop_orig_idx - sf
+                    if last_good_rgb is not None and last_good_idx is not None:
+                        w = (drop_orig_idx - last_good_idx) / float(orig_idx - last_good_idx)
+                        blended = np.clip(
+                            last_good_rgb.astype(np.float32) * (1.0 - w)
+                            + rgb.astype(np.float32) * w,
+                            0,
+                            255,
+                        ).astype(np.uint8)
+                        _write_rgba(drop_local, blended)
+                    else:
+                        _write_rgba(drop_local, rgb)
+                pending_drops.clear()
+
+            _write_rgba(local_idx, rgb)
+            last_good_rgb = rgb
+            last_good_idx = orig_idx
+
+        if total_seen == 0:
+            raise RuntimeError(f"No frames decoded from {input_video}")
+
+        # Flush any trailing dropped frames inside the slice using the last good frame.
+        if pending_drops:
+            if last_good_rgb is None:
+                raise RuntimeError("All usable frames were dropped; cannot build frame-bank.")
+            for drop_orig_idx in pending_drops:
+                _write_rgba(drop_orig_idx - sf, last_good_rgb)
+            pending_drops.clear()
+
+        n_src = len(saved_src_paths)
+        if n_src < 2:
+            raise RuntimeError("Need at least 2 usable frames to build an orbital frame-bank.")
+
+        saved_count = 0
+        deg_to_src: dict[str, int] = {}
+        final_stage = stage_dir / "bank"
+        final_stage.mkdir(parents=True, exist_ok=True)
+
+        if save_all_degrees:
+            for deg in range(degrees):
+                shifted = (deg + front_offset_deg) % degrees
+                src_pos = (shifted / float(degrees)) * (n_src - 1)
+                src_idx = int(round(src_pos))
+                deg_to_src[str(deg)] = src_idx
+                shutil.copy2(saved_src_paths[src_idx], final_stage / f"deg_{deg:03d}.png")
+                saved_count += 1
+        else:
+            for idx, src_png in enumerate(saved_src_paths):
+                deg = int(round((idx / float(n_src - 1)) * (degrees - 1)))
+                deg_to_src[str(deg)] = idx
+                shutil.copy2(src_png, final_stage / f"src_{idx:04d}_deg_{deg:03d}.png")
+                saved_count += 1
+
+        manifest = {
+            "source_video": str(input_video.resolve()),
+            "width": width,
+            "height": height,
+            "fps": meta["fps"],
+            "rotation": meta["rotation"],
+            "source_frames_used": n_src,
+            "degrees": degrees,
+            "front_offset_deg": front_offset_deg,
+            "key_low": key_low,
+            "key_high": key_high,
+            "despill": despill,
+            "phase_anchors": {
+                "front_0": 0,
+                "back_swap_180": 180 % degrees,
+                "front_hero_360": 360 % degrees,
+                "back_swap_540": 540 % degrees,
+            },
+            "saved_pngs": saved_count,
+        }
+        (final_stage / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+        # Atomically replace out_dir contents so interrupted runs never leave mixed-generation banks.
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for old_png in out_dir.glob("*.png"):
+            old_png.unlink()
+        old_manifest = out_dir / "manifest.json"
+        if old_manifest.exists():
+            old_manifest.unlink()
+        for item in final_stage.iterdir():
+            os.replace(item, out_dir / item.name)
+        return manifest
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def angle_curve_720_whip(t_norm: float) -> tuple[float, float]:
@@ -236,6 +363,57 @@ def angle_curve_720_whip(t_norm: float) -> tuple[float, float]:
     return theta % 720.0, vel_norm
 
 
+def composite_premultiplied_shutter_blur(
+    samples_rgba_u8: list[tuple[float, np.ndarray]],
+    bg_canvas: np.ndarray,
+) -> np.ndarray:
+    """Premultiply RGBA samples before weighted shutter-blur averaging, then composite over bg_canvas.
+
+    Averaging straight RGB and alpha separately darkens moving semi-transparent edges because RGB
+    gets weighted by alpha twice. Premultiplying RGB by alpha first preserves edge luminance cleanly.
+    """
+    premul_rgb = np.zeros_like(bg_canvas, dtype=np.float32)
+    alpha_acc = np.zeros((bg_canvas.shape[0], bg_canvas.shape[1], 1), dtype=np.float32)
+    for weight, rgba_u8 in samples_rgba_u8:
+        a = rgba_u8[..., 3:4].astype(np.float32) / 255.0
+        rgb = rgba_u8[..., :3].astype(np.float32)
+        premul_rgb += weight * (rgb * a)
+        alpha_acc += weight * a
+    return np.clip(premul_rgb + bg_canvas * (1.0 - alpha_acc), 0.0, 255.0).astype(np.uint8)
+
+
+def plan_swap_schedule(total_banks: int, *, fps: int, beat_sec: float) -> list[tuple[int, float, float]]:
+    """Build per-frame ``(active_bank, deg, vel_norm)`` schedule.
+
+    Guarantees that for every bank transition ``beat_idx >= 1``, the frame crossing 180°
+    (closest to 180° at or just after crossing) snaps explicitly to ``deg = 180.0`` with
+    peak velocity (``vel_norm = 1.0``) even under coarse ``fps`` / ``beat_sec`` combinations.
+    """
+    total_frames = max(1, int(round(total_banks * beat_sec * fps)))
+    raw_schedule: list[list] = []
+    for fi in range(total_frames):
+        t = fi / float(fps)
+        beat_f = t / beat_sec
+        beat_idx = min(total_banks - 1, int(beat_f))
+        t_norm = min(0.9999, beat_f - beat_idx)
+        deg, vel_norm = angle_curve_720_whip(t_norm)
+        active_bank = beat_idx if (deg >= 180.0 or beat_idx == 0) else (beat_idx - 1)
+        raw_schedule.append([fi, beat_idx, active_bank, deg, vel_norm])
+
+    # Ensure every beat >= 1 transition lands on an explicit 180° pure-back seam frame.
+    for beat_idx in range(1, total_banks):
+        beat_rows = [row for row in raw_schedule if row[1] == beat_idx]
+        if not beat_rows:
+            continue
+        crossing_rows = [row for row in beat_rows if row[3] >= 180.0]
+        seam_row = crossing_rows[0] if crossing_rows else min(beat_rows, key=lambda r: abs(r[3] - 180.0))
+        seam_row[2] = beat_idx
+        seam_row[3] = 180.0
+        seam_row[4] = 1.0
+
+    return [(row[2], float(row[3]), float(row[4])) for row in raw_schedule]
+
+
 def compose_swap_reel(
     bank_dirs: list[Path],
     output_mp4: Path,
@@ -243,11 +421,12 @@ def compose_swap_reel(
     fps: int = 30,
     beat_sec: float = 2.22,
     bg_hex: str = "#1A1216",
+    max_cache_bytes: int = 256 * 1024 * 1024,
 ) -> dict:
     """
     Compose N 720° frame-banks into a beat-synced whip-spin video where
     every bank transition happens strictly at 180° pure-back peak velocity
-    with directional shutter motion blur.
+    with premultiplied directional shutter motion blur.
     """
     if len(bank_dirs) < 1:
         raise ValueError("Need at least one frame-bank directory.")
@@ -262,10 +441,14 @@ def compose_swap_reel(
         raise ValueError(f"Invalid hex color: {bg_hex!r} (expected #RRGGBB)")
     bg_rgb = tuple(int(bg_hex_clean[i : i + 2], 16) for i in (0, 2, 4))
 
-    total_beats = len(bank_dirs)
-    total_frames = max(1, int(round(total_beats * beat_sec * fps)))
+    schedule = plan_swap_schedule(len(bank_dirs), fps=fps, beat_sec=beat_sec)
+    total_frames = len(schedule)
 
     output_mp4.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{output_mp4.stem}_", suffix=".mp4", dir=str(output_mp4.parent))
+    os.close(fd)
+    tmp_mp4 = Path(tmp_name)
+
     cmd = [
         "ffmpeg", "-y",
         "-f", "rawvideo",
@@ -278,23 +461,31 @@ def compose_swap_reel(
         "-crf", "18",
         "-pix_fmt", "yuv420p",
         "-movflags", "+faststart",
-        str(output_mp4),
+        str(tmp_mp4),
     ]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
     assert proc.stdin is not None
 
-    cache: dict[tuple[int, int], np.ndarray] = {}
+    # Byte-bounded LRU cache storing compact uint8 RGBA frames (4x smaller than float32).
+    cache: OrderedDict[tuple[int, int], np.ndarray] = OrderedDict()
+    cache_bytes = 0
 
     def load_deg(bank_idx: int, deg: int) -> np.ndarray:
+        nonlocal cache_bytes
         n_deg = int(manifests[bank_idx].get("degrees", 720))
         deg_mapped = int(round((deg % 720.0) / 720.0 * n_deg)) % n_deg
         key = (bank_idx, deg_mapped)
-        if key not in cache:
-            p = bank_dirs[bank_idx] / f"deg_{deg_mapped:03d}.png"
-            cache[key] = np.array(Image.open(p).convert("RGBA"), dtype=np.float32)
-            if len(cache) > 120:
-                cache.pop(next(iter(cache)))
-        return cache[key]
+        if key in cache:
+            cache.move_to_end(key)
+            return cache[key]
+        p = bank_dirs[bank_idx] / f"deg_{deg_mapped:03d}.png"
+        arr = np.array(Image.open(p).convert("RGBA"), dtype=np.uint8)
+        cache[key] = arr
+        cache_bytes += arr.nbytes
+        while len(cache) > 1 and cache_bytes > max_cache_bytes:
+            _, evicted = cache.popitem(last=False)
+            cache_bytes -= evicted.nbytes
+        return arr
 
     bg_canvas = np.zeros((h, w, 3), dtype=np.float32)
     bg_canvas[..., 0] = bg_rgb[0]
@@ -302,35 +493,35 @@ def compose_swap_reel(
     bg_canvas[..., 2] = bg_rgb[2]
 
     try:
-        for fi in range(total_frames):
-            t = fi / float(fps)
-            beat_f = t / beat_sec
-            beat_idx = min(total_beats - 1, int(beat_f))
-            t_norm = min(0.9999, beat_f - beat_idx)
-            deg, vel_norm = angle_curve_720_whip(t_norm)
-
-            # Swap strictly at 180° pure-back (t_norm >= 0.25 transitions into current beat's bank)
-            active_bank = beat_idx if (deg >= 180.0 or beat_idx == 0) else (beat_idx - 1)
-
-            # Shutter motion blur proportional to angular velocity (blend 3 adjacent degree samples)
+        for active_bank, deg, vel_norm in schedule:
             if vel_norm > 0.55:
                 spread = int(round(4 + 10 * vel_norm))
-                rgba = (
-                    0.25 * load_deg(active_bank, int(deg - spread))
-                    + 0.50 * load_deg(active_bank, int(deg))
-                    + 0.25 * load_deg(active_bank, int(deg + spread))
-                )
+                samples = [
+                    (0.25, load_deg(active_bank, int(round(deg - spread)))),
+                    (0.50, load_deg(active_bank, int(round(deg)))),
+                    (0.25, load_deg(active_bank, int(round(deg + spread)))),
+                ]
             else:
-                rgba = load_deg(active_bank, int(deg))
+                samples = [(1.0, load_deg(active_bank, int(round(deg))))]
 
-            alpha = rgba[..., 3:4] / 255.0
-            comp = rgba[..., :3] * alpha + bg_canvas * (1.0 - alpha)
-            proc.stdin.write(np.clip(comp, 0, 255).astype(np.uint8).tobytes())
-    finally:
+            comp_u8 = composite_premultiplied_shutter_blur(samples, bg_canvas)
+            proc.stdin.write(comp_u8.tobytes())
+    except Exception:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        proc.wait()
+        tmp_mp4.unlink(missing_ok=True)
+        raise
+    else:
         proc.stdin.close()
         rc = proc.wait()
-    if rc != 0:
-        raise RuntimeError(f"FFmpeg compose failed with code {rc}")
+        if rc != 0:
+            tmp_mp4.unlink(missing_ok=True)
+            raise RuntimeError(f"FFmpeg compose failed with code {rc}")
+        os.replace(tmp_mp4, output_mp4)
+
     return {
         "ok": True,
         "output": str(output_mp4.resolve()),

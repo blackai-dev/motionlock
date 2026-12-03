@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -14,6 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools"))
 
 import greenscreen_framebank as gs  # noqa: E402
+import motion_title_card as mtc  # noqa: E402
 
 
 def test_chroma_key_preserves_white_yellow_and_removes_green():
@@ -140,3 +142,88 @@ def test_motion_title_card_cli_help_lists_swatch_sweep():
     assert "mask-reveal" in out
     assert "impact-slam" in out
     assert "--no-alive-drift" in out
+
+
+def test_premultiplied_shutter_blur_avoids_edge_darkening():
+    # Moving white subject (255,255,255,255) on 2 samples and transparent (0,0,0,0) on 1 sample
+    # over white background (255,255,255) MUST stay pure white (255), never darkened to ~212.
+    fg = np.full((4, 4, 4), 255, dtype=np.uint8)
+    empty = np.zeros((4, 4, 4), dtype=np.uint8)
+    bg = np.full((4, 4, 3), 255.0, dtype=np.float32)
+
+    out = gs.composite_premultiplied_shutter_blur([(0.25, empty), (0.50, fg), (0.25, fg)], bg)
+    assert int(out[0, 0, 0]) == 255
+    assert int(out[0, 0, 1]) == 255
+    assert int(out[0, 0, 2]) == 255
+
+
+def test_plan_swap_schedule_always_hits_180_seam_on_coarse_fps():
+    # Previously fps=12, beat_sec=0.5 skipped 180° (jumped from ~89° straight to ~271°).
+    sched = gs.plan_swap_schedule(3, fps=12, beat_sec=0.5)
+    for bank_idx in (1, 2):
+        bank_frames = [row for row in sched if row[0] == bank_idx]
+        assert bank_frames, f"Expected frames for bank {bank_idx}"
+        first_deg, first_vel = bank_frames[0][1], bank_frames[0][2]
+        assert abs(first_deg - 180.0) < 1e-6, f"Bank {bank_idx} must enter at 180°, got {first_deg}"
+        assert first_vel == 1.0
+
+
+def test_probe_video_accounts_for_90deg_rotation_metadata(tmp_path: Path):
+    # Encode a 160x96 clip then remux with 90° rotate metadata (works on FFmpeg 4.x–7.x) -> display size 96x160
+    base_mp4 = tmp_path / "base.mp4"
+    rot_mp4 = tmp_path / "rotated.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=#00B140:s=160x96:d=0.25:r=24",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            str(base_mp4),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-i", str(base_mp4),
+            "-c", "copy",
+            "-metadata:s:v:0", "rotate=90",
+            str(rot_mp4),
+        ],
+        check=True,
+    )
+    meta_gs = gs.probe_video(rot_mp4)
+    meta_mtc = mtc.probe_video(rot_mp4)
+    assert (meta_gs["width"], meta_gs["height"]) == (96, 160)
+    assert (meta_mtc["width"], meta_mtc["height"]) == (96, 160)
+    # Streaming decode with probed display dimensions must succeed cleanly
+    frames = gs.read_video_rgb_frames(rot_mp4, meta_gs["width"], meta_gs["height"])
+    assert len(frames) >= 4
+    assert frames[0].shape == (160, 96, 3)
+
+
+def test_impact_slam_honors_hold_end_and_exit_envelope():
+    html = mtc.HTML_TEMPLATE
+    start = html.index("function renderImpactSlam")
+    end = html.index("function renderLowerThird")
+    body = html[start:end]
+    assert "const doExit = !cfg.hold_end;" in body
+    assert "const dur = cfg.duration;" in body
+    assert "scrimOut" in body
+    assert "k.globalAlpha = exitAlpha;" in body
+
+
+def test_director_prompt_core_has_no_broken_local_links_or_phantom_scripts():
+    skill_dir = REPO_ROOT / "skills" / "director-prompt-core"
+    md_files = [skill_dir / "SKILL.md", *sorted((skill_dir / "references").glob("*.md"))]
+    link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+    for md in md_files:
+        text = md.read_text(encoding="utf-8")
+        assert "scripts/moderation_prescreen.py" not in text
+        assert "scripts/shot_table_check.py" not in text
+        assert "data/moderation-cues.json" not in text
+        assert "data/direction-traps.json" not in text
+        for target in link_re.findall(text):
+            if target.startswith(("http://", "https://", "#")):
+                continue
+            resolved = (md.parent / target).resolve()
+            assert resolved.exists(), f"Broken local markdown link {target!r} in {md}"
