@@ -1,0 +1,32 @@
+{
+  "name": "snow_maple_demo",
+  "backend": "gflow",
+  "model": "omni-1.2",
+  "aspect": "16:9",
+  "resolution": "720p",
+  "max_total_credits": 120,
+  "scene_geometry": "Wide snow-covered stone courtyard with crimson maple trees flanking left and right, camera staying facing north throughout.",
+  "output_filename": "snow_maple_21s.mp4",
+  "acts": [
+    {
+      "id": "act1_anchor",
+      "type": "anchor",
+      "initial_frame": "assets/clash.jpg",
+      "duration": 6,
+      "prompt": "A lone swordsman in dark indigo robes draws a steel sword in a quiet snowy maple courtyard, slow circular tracking shot, crisp natural daylight, realistic footsteps in snow."
+    },
+    {
+      "id": "act2_strike",
+      "type": "extend",
+      "duration": 8,
+      "prompt": "Seamless continuation from the exact last frame: the swordsman pivots into a low spinning slash that sweeps red maple leaves and snow dust across the foreground, tracking handheld camera."
+    },
+    {
+      "id": "act3_settle",
+      "type": "extend",
+      "duration": 8,
+      "end_frame": "assets/clash.jpg",
+      "prompt": "Seamless continuation: the swordsman lands cleanly in a low bow stance, sheaths the sword with a metallic click as snow settles back across the original courtyard."
+    }
+  ]
+}

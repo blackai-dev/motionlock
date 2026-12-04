@@ -1,0 +1,11 @@
+# Core runtime dependencies (chain CLI/MCP, SMPL foot-lock, green-screen frame-bank)
+numpy>=1.24
+pillow>=10.0
+
+# Optional: HTML5 Canvas 2D title cards (tools/motion_title_card.py) & 2D previs (render_previs.py)
+# Uncomment or install separately:
+#   pip install playwright && playwright install chromium
+# playwright>=1.44
+
+# Optional: running unit & integration tests
+# pytest>=7.4
