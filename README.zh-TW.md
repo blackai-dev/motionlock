@@ -89,6 +89,8 @@ python3 -m chain.cli mcp-config
 
 > 內建 T4 防踩雷：GVHMR 抽完 `.npz` **立刻先備份進 Drive** 才進 Blender（也支援 `RENDER_ONLY_NPZ` 只出骨架）、`STATIC_CAM=0` 遇 `pycolmap` 不相容會自動降級不崩潰，Blender 預設開啟 OptiX/CUDA GPU 去噪（`FAST_T4=1`）。
 
+- **選配 2026 新世代白模升級（`smpl_3d/colab_convert_anny.py`）**：可把 2019 SMPL-X（10,475 頂點）一鍵升級成 **NAVER ANNY v0.6（Apache 2.0、13,718 頂點、預設免審查網格）**，肩頸側腰變形更自然（平均誤差約 9 mm），還能用語意滑桿直接換體型（`--preset fitted | idol_slim | athletic_female | athletic_male` 或自訂 `--height / --weight / --muscle`），完全無縫相容現有 Blender 算圖。
+
 ---
 
 ## 2. 多幕串接成 `>20 秒` 連貫長片（CLI + MCP）

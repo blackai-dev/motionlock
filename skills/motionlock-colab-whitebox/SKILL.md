@@ -80,6 +80,24 @@ python3 /content/motionlock/smpl_3d/colab_extract_gvhmr.py
   fi
   ```
 - Verify `/content/smpl_motion_gvhmr.npz` exists and inspect its frame count before rendering.
+- **Optional Step 3b — Upgrade White-Model Mesh to 2026 NAVER ANNY (Apache 2.0 + Semantic Body Sliders)**:
+  Replace the 2019 SMPL-X mesh (`10,475` verts, non-commercial) with a cleaner, denser **2026 NAVER ANNY v0.6** mesh (`13,718` verts / `27,420` triangles, Apache 2.0, nipple-free default, smoother shoulder/torso deformation) while keeping GVHMR's exact floor contact and `.npz` schema:
+  ```bash
+  # Keep exact fitted actor proportions (~9mm PVE):
+  python3 /content/motionlock/smpl_3d/colab_convert_anny.py \
+    --input /content/smpl_motion_gvhmr.npz \
+    --output /content/smpl_motion_anny.npz \
+    --preset fitted
+
+  # Or retarget the exact same choreography onto a different semantic body shape:
+  # Presets: fitted | idol_slim | athletic_female | athletic_male | stylized_teen
+  # Custom sliders (0.0–1.0): --gender --age --height --weight --muscle --proportions
+  python3 /content/motionlock/smpl_3d/colab_convert_anny.py \
+    --input /content/smpl_motion_gvhmr.npz \
+    --output /content/smpl_motion_anny.npz \
+    --preset idol_slim
+  ```
+  Then pass `/content/smpl_motion_anny.npz` straight into Step 4 Blender rendering (100% drop-in compatible).
 - **`.npz`-only fast exit**: If the user only needs the extracted 3D motion (to download and render locally on a faster desktop GPU), stop here and report `$DRIVE_OUT/smpl_motion_gvhmr.npz` if the Drive copy succeeded, or `/content/smpl_motion_gvhmr.npz` when Drive is not mounted.
 
 ### Step 4: Headless Blender 4.2 Setup + Fast Keyframe QA

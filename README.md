@@ -89,6 +89,8 @@ Extract world-grounded 3D motion (**GVHMR + automatic ground leveling + jump-pre
 
 > Built-in T4 safeguards: `.npz` is saved to Google Drive *before* Blender starts (with a `RENDER_ONLY_NPZ` option), `STATIC_CAM=0` falls back cleanly if Colab's `pycolmap` mismatches, and Blender uses OptiX/CUDA GPU denoising (`FAST_T4=1`).
 
+- **Optional 2026 Body Upgrade (`smpl_3d/colab_convert_anny.py`)**: Swap the 2019 SMPL-X mesh (`10,475` verts) for **NAVER ANNY v0.6 (Apache 2.0, `13,718` verts, nipple-free default)** with cleaner shoulder/torso anatomy (~9 mm PVE) and semantic body sliders (`--preset fitted | idol_slim | athletic_female | athletic_male`, plus `--height / --weight / --muscle`) — 100% drop-in compatible with Blender rendering.
+
 ---
 
 ## 2. Chain Clips into `>20s` Films (CLI + MCP)
