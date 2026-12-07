@@ -72,10 +72,11 @@ python3 tools/greenscreen_framebank.py self-test --outdir out/gs_qa
 python3 -m chain.cli mcp-config
 ```
 
-內建 3 套 Agent Skills（`skills/`）：
+內建 4 套 Agent Skills（`skills/`）：
 - [`skills/motionlock-colab-whitebox/`](skills/motionlock-colab-whitebox/SKILL.md) — 在 Colab 內用 `agy` 一條龍出 3D 白模。
 - [`skills/motionlock-chain/`](skills/motionlock-chain/SKILL.md) — 多幕 `>20s` 尾幀串接、接縫驗片與無縫剪輯。
 - [`skills/director-prompt-core/`](skills/director-prompt-core/SKILL.md) — 分鏡幾何表、繞鏡避坑詞庫與合規預檢。
+- [`skills/acestep-colab-bgm/`](skills/acestep-colab-bgm/SKILL.md) — 免費 Colab T4 跑 ACE-Step 1.5（MIT）生成指定 BPM／秒數配樂並無損 `-14 LUFS` 混音上片。
 
 ---
 
@@ -159,5 +160,6 @@ python3 -m pytest -v chain/ smpl_3d/test_motionlock_v03.py tools/test_showcase_k
 - 片尾字卡與掃光緩動曲線（`#005`、`#022`、`#024`）移植自 [showheyohtaki/motion-prompt](https://github.com/showheyohtaki/motion-prompt)（MIT）。
 - 720° 綠幕幀庫、180° 背面高速換裝與中段永不歸零緩漂色卡曲線靈感來自 [@XinWEN2001](https://x.com/XinWEN2001/status/2128344668639490190)。
 - Colab 世界座標 3D 動捕執行期串接 [zju3dv/GVHMR](https://github.com/zju3dv/GVHMR)。
+- Colab 免授權費 AI 配樂執行期串接 [ACE-Music/ACE-Step-1.5](https://github.com/ACE-Music/ACE-Step-1.5)（MIT）。
 
 本專案以 [MIT License](LICENSE) 釋出。

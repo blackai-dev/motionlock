@@ -76,6 +76,7 @@ Included Agent Skills (`skills/`):
 - [`skills/motionlock-colab-whitebox/`](skills/motionlock-colab-whitebox/SKILL.md) — End-to-end 3D whitebox generation inside Google Colab (`agy`).
 - [`skills/motionlock-chain/`](skills/motionlock-chain/SKILL.md) — Multi-act `>20s` tail-frame chaining, seam QA, and stitching.
 - [`skills/director-prompt-core/`](skills/director-prompt-core/SKILL.md) — Shot-table geometry, anti-trap directing rules, and moderation pre-screen.
+- [`skills/acestep-colab-bgm/`](skills/acestep-colab-bgm/SKILL.md) — Royalty-free exact-BPM/duration AI BGM on free Colab T4 (ACE-Step 1.5 MIT) + lossless `-14 LUFS` MP4 mux.
 
 ---
 
@@ -159,5 +160,6 @@ python3 -m pytest -v chain/ smpl_3d/test_motionlock_v03.py tools/test_showcase_k
 - Kinetic title easing/timing specs (`#005`, `#022`, `#024`) ported from [showheyohtaki/motion-prompt](https://github.com/showheyohtaki/motion-prompt) (MIT).
 - 720° green-screen frame-bank, 180° peak-velocity swap, and continuous-drift swatch curve inspired by [@XinWEN2001](https://x.com/XinWEN2001/status/2128344668639490190).
 - World-grounded 3D capture powered at runtime on Colab by [zju3dv/GVHMR](https://github.com/zju3dv/GVHMR).
+- Royalty-free Colab AI BGM powered at runtime by [ACE-Music/ACE-Step-1.5](https://github.com/ACE-Music/ACE-Step-1.5) (MIT).
 
 Released under the [MIT License](LICENSE).
