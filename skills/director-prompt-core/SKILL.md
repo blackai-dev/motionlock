@@ -45,6 +45,11 @@ Before sending to Muse / Flow / Seedance, scan for trigger words (weapons, injur
 - **Anti-"Mona Lisa" orbital eye-lock**: During orbital/bullet-time shots, explicitly lock: `eyes and gaze strictly fixed straight ahead past nose tip; head turns 40° -> gaze turns 40° with it; never side-eye the lens; zero blinking`.
 - **180° peak-velocity seam hide**: Hide outfit/product swaps strictly on the **180° pure-back frame at peak angular velocity** (max directional motion blur), never on slow front-facing frames.
 - **Anti-PPT kinetic curve (Never zero velocity mid-hold)**: Overlay cards/titles in `tools/motion_title_card.py` must follow **Fast entry → Slow continuous drift (never dead-stop at `0 px/s`) → Fast exit** (`--preset swatch-sweep` for flying swatch/product cards; built-in subtle breathing drift on `mask-reveal` & `impact-slam`).
+- **3D Mannequin & Restyle Upgrades (inspired by `gnipbao/video-to-mannequin`, MIT + Ep16 Flow findings)**:
+  - **Multi-character Red/White color-coding**: For 1v1 / multi-person MotionLock 3D white-models (e.g., basketball defender, combat duo), tint the hero protagonist mesh solid crimson-red and secondary characters pure white (just as high-contrast product zones are color-coded) to stop identity/outfit swapping in Flow/Muse restyling.
+  - **Moderation-safe fitted wardrobe phrasing**: Never describe SMPL/ANNY white-models as bare/nude/skin-tight bodysuit in prompts; explicitly specify clear fitted athletic tee/jersey + shorts/pants boundaries to prevent false-positive safety rejections.
+  - **Silent video generation + lossless local audio mux**: When source footage or BGM already has clean audio, disable model audio generation (where supported) and mux the original track locally via `ffmpeg -c:a copy` to save credits and avoid copyright blocks.
+  - **Orbital camera anti-wallpaper rule**: Never pass a full-scene character ref with a static background (e.g., fixed backboard/poles) into a 3D orbital bullet-time shot — Flow/Muse will pin the background flat and spin the actor in place. Use a tight background-free character/product ref + asymmetric 3D court landmarks (single-side bright backboard, 3-point arc) in the whitebox so background parallax forces true camera orbit.
 
 ## Reference Files (Load Only When Needed)
 - `references/direct-for-the-model.md` — Full 10-rule literal directing handbook
