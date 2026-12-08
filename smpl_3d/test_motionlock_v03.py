@@ -304,18 +304,19 @@ def test_colab_notebook_valid_nbformat_ast_and_early_npz_persist():
         ast.parse(src)
 
     cell3_src = "".join(code_cells[-1]["source"])
-    # .npz copy to out_dir must occur BEFORE blender_smpl_fpv.py runs
-    idx_extract = cell3_src.index("colab_extract_gvhmr.py")
+    # .npz copy to out_dir must occur BEFORE Blender renders so GPU work is never lost on disconnect
+    idx_extract = cell3_src.index("colab_whitebox_v5_free.py")
     idx_npz_copy = cell3_src.index("shutil.copy2(npz_path, npz_dst)")
-    idx_blender = cell3_src.index("blender_smpl_fpv.py")
+    idx_blender = cell3_src.index("blender_studio_anny.py")
     assert idx_extract < idx_npz_copy < idx_blender
     assert "RENDER_ONLY_NPZ" in cell3_src
-    assert "FALLBACK_STATIC_CAM" in cell3_src
-    assert "FAST_T4" in cell3_src
+    assert "--skip-blender" in cell3_src
+    assert "SMPLX_NEUTRAL" not in cell3_src
 
     skill_path = repo_root / "skills" / "motionlock-colab-whitebox" / "SKILL.md"
     skill_md = skill_path.read_text(encoding="utf-8")
-    assert skill_md.index("cp -f /content/smpl_motion_gvhmr.npz") < skill_md.index("### Step 4:")
+    assert "colab_whitebox_v5_free.py" in skill_md
+    assert skill_md.index("motionlock_v5_free_anny.npz") < skill_md.index("### Step 4:")
 
 
 if __name__ == "__main__":

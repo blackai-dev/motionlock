@@ -6,10 +6,11 @@
 
 **Lock character motion & camera across AI video clips — from a single reference video to 20s+ seamless films or 720° commercial outfit swaps.**
 
-*Works on macOS & Linux (no Windows) · Free Colab T4 · CLI + MCP + Agent Skills · MIT License*
+*v0.7 · Works on macOS & Linux (no Windows) · Free Colab T4 (`v5-free` Zero SMPL-X) · CLI + MCP + Agent Skills · MIT + Apache-2.0*
 
 [繁體中文](README.zh-TW.md) · [Open 3D Whitebox in Colab](https://colab.research.google.com/github/blackai-dev/motionlock/blob/main/colab/MotionLock_Whitebox_Agy.ipynb) · [Architecture & Benchmarks](docs/ARCHITECTURE_AND_BENCHMARKS.md) · [Prompt Templates](PROMPTS.md)
 
+[![Release: v0.7](https://img.shields.io/badge/Release-v0.7-2563eb?style=flat-square)](https://github.com/blackai-dev/motionlock/releases/tag/v0.7)
 [![License: MIT](https://img.shields.io/badge/License-MIT-16a34a?style=flat-square)](LICENSE)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/blackai-dev/motionlock/blob/main/colab/MotionLock_Whitebox_Agy.ipynb)
 [![Tests](https://github.com/blackai-dev/motionlock/actions/workflows/tests.yml/badge.svg)](https://github.com/blackai-dev/motionlock/actions/workflows/tests.yml)
@@ -41,7 +42,7 @@ MotionLock gives you **3 focused, independent workflows** — use just the one y
 
 | What do you want to make? | Best tool here | Needs local GPU? | Start |
 |---|---|---:|---|
-| **1. Turn real footage into a 3D white-model** (for Flow / Muse motion transfer) | Free Colab T4 (`GVHMR + FootLock + Blender 4.2`) | **No** | [Jump to Workflow 1](#1-real-video--3d-whitebox-free-colab) |
+| **1. Turn real footage into a 3D white-model** (for Flow / Muse motion transfer) | Free Colab T4 (**v0.7 `v5-free`**: Zero SMPL-X · RTMPose + MediaPipe + ANNY + Blender 4.2) | **No** | [Jump to Workflow 1](#1-real-video--3d-whitebox-free-colab--v07-v5-free) |
 | **2. Chain short clips into a `>20s` consistent film** (exact last-frame + budget guard) | `chain` CLI + Stdio MCP (`gflow` / `muse`) | **No** | [Jump to Workflow 2](#2-chain-clips-into-20s-films-cli--mcp) |
 | **3. 720° green-screen outfit swap & kinetic end-cards** (commercial showcase) | `tools/` + `director-prompt-core` Skill | **No** | [Jump to Workflow 3](#3-720-green-screen-swap--kinetic-title-cards) |
 
@@ -73,27 +74,27 @@ python3 -m chain.cli mcp-config
 ```
 
 Included Agent Skills (`skills/`):
-- [`skills/motionlock-colab-whitebox/`](skills/motionlock-colab-whitebox/SKILL.md) — End-to-end 3D whitebox generation inside Google Colab (`agy`).
+- [`skills/motionlock-colab-whitebox/`](skills/motionlock-colab-whitebox/SKILL.md) — End-to-end **v0.7 (`v5-free`)** zero-SMPL 3D whitebox generation inside Google Colab (`agy`).
 - [`skills/motionlock-chain/`](skills/motionlock-chain/SKILL.md) — Multi-act `>20s` tail-frame chaining, seam QA, and stitching.
 - [`skills/director-prompt-core/`](skills/director-prompt-core/SKILL.md) — Shot-table geometry, anti-trap directing rules, and moderation pre-screen.
 - [`skills/acestep-colab-bgm/`](skills/acestep-colab-bgm/SKILL.md) — Royalty-free exact-BPM/duration AI BGM on free Colab T4 (ACE-Step 1.5 MIT) + lossless `-14 LUFS` MP4 mux.
 
 ---
 
-## 1. Real Video → 3D Whitebox (Free Colab)
+## 1. Real Video → 3D Whitebox (Free Colab · v0.7 `v5-free`)
 
-Extract world-grounded 3D motion (**GVHMR + automatic ground leveling + jump-preserving foot lock**) and render a 360° Blender Cycles white-model — all on a **free Google Colab T4**.
+Extract world-grounded 3D whole-body + 42-keypoint hand motion and render a clean 360° Blender 4.2 Cycles white-model — all on a **free Google Colab T4**, with **zero SMPL-X, zero GVHMR, and zero MPI registration**.
 
 1. Click **Open In Colab**: [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/blackai-dev/motionlock/blob/main/colab/MotionLock_Whitebox_Agy.ipynb) and pick **Runtime → T4 GPU**.
-2. Upload your clip + `SMPLX_NEUTRAL.npz` (free registration at [smpl-x.is.tue.mpg.de](https://smpl-x.is.tue.mpg.de/) — never bundled per license) to Google Drive.
-3. Run **Cell 1** to mount Drive & install the skill, then either invoke `/motionlock-colab-whitebox` in Colab's built-in **Antigravity CLI (`agy`)** or run **Cell 3** directly.
+2. Upload **only your reference video** to Google Drive — no MPI account or `SMPLX_NEUTRAL.npz` required.
+3. Run **Cell 1** to mount Drive & install the skill, then either invoke `/motionlock-colab-whitebox` in Colab's built-in **Antigravity CLI (`agy`)** or run **Cell 3** directly (`smpl_3d/colab_whitebox_v5_free.py` + `smpl_3d/blender_studio_anny.py`).
 
-> Built-in T4 safeguards: `.npz` is saved to Google Drive *before* Blender starts (with a `RENDER_ONLY_NPZ` option), `STATIC_CAM=0` falls back cleanly if Colab's `pycolmap` mismatches, and Blender uses OptiX/CUDA GPU denoising (`FAST_T4=1`).
+> Built-in T4 safeguards: `motionlock_v5_free_anny.npz`, `v5_free_qa_summary.json`, and `diag_v5_free_overlay.png` are backed up to Google Drive *before* Blender starts (with a `RENDER_ONLY_NPZ` resume toggle), closed-form metric PnP + floor-pitch leveling keeps feet grounded, and Blender uses OptiX/CUDA GPU denoising (`FAST_T4=1`).
 
-- **Recommended 100% Commercial-Free Engine (`smpl_3d/colab_whitebox_v5_free.py` — Zero SMPL-X, Zero GVHMR, Zero Registration)**:
-  - Runs 100% on **Apache-2.0 + MIT** code and weights (`RTMPose-WholeBody` 133-kpt + `MediaPipe Pose Landmarker Heavy` 3D world prior + closed-form metric PnP / floor-pitch leveling + direct native **NAVER ANNY v0.6** `104`-bone whole-body & 42-kpt hand optimizer + `smpl_3d/blender_studio_anny.py`). No MPI account or `SMPLX_NEUTRAL.npz` upload required — commercial use permitted out of the box.
-- **Optional Research / Post-Convert Tools (`smpl_3d/colab_convert_anny.py` & `smpl_3d/colab_whitebox_v4_anny.py`)**:
-  - Fast post-convert any existing SMPL-X `.npz` to **NAVER ANNY v0.6 (Apache 2.0, `13,718` verts)** with `smpl_3d/colab_convert_anny.py` (`--preset fitted | idol_slim | athletic_female | athletic_male | stylized_teen`), or run the GVHMR-initialized v4 research pipeline (`smpl_3d/colab_whitebox_v4_anny.py`, math spec in [`docs/WHITEBOX_V4_MATH.md`](docs/WHITEBOX_V4_MATH.md)).
+- **Default v0.7 Engine (`smpl_3d/colab_whitebox_v5_free.py` — 100% Commercial-Free MIT + Apache-2.0)**:
+  - Runs 100% on **Apache-2.0 + MIT** code and weights (`RTMPose-WholeBody` 133-kpt + `MediaPipe Pose Landmarker Heavy` 3D world prior + closed-form metric PnP / floor-pitch leveling + direct native **NAVER ANNY v0.6** `104`-bone whole-body & 42-kpt hand optimizer + `smpl_3d/blender_studio_anny.py`, `--preset idol_slim | fitted | athletic_female | athletic_male | stylized_teen`). Commercial use permitted out of the box.
+- **Optional Legacy / Research Pipelines (`colab_extract_gvhmr.py`, `colab_whitebox_v4_anny.py`, `colab_convert_anny.py`)**:
+  - Kept for academic A/B comparisons or post-converting existing SMPL-X `.npz` files to ANNY v0.6 (`13,718` verts) with user-supplied MPI `SMPLX_NEUTRAL.npz` & GVHMR weights (math spec in [`docs/WHITEBOX_V4_MATH.md`](docs/WHITEBOX_V4_MATH.md)).
 
 ---
 
@@ -162,7 +163,7 @@ python3 -m pytest -v chain/ smpl_3d/ tools/test_showcase_kit.py
 - Directing discipline & trap tables distilled from [Emily2040/seedance-2.0](https://github.com/Emily2040/seedance-2.0) (MIT, see [`skills/director-prompt-core/references/LICENSE`](skills/director-prompt-core/references/LICENSE)).
 - Kinetic title easing/timing specs (`#005`, `#022`, `#024`) ported from [showheyohtaki/motion-prompt](https://github.com/showheyohtaki/motion-prompt) (MIT).
 - 720° green-screen frame-bank, 180° peak-velocity swap, and continuous-drift swatch curve inspired by [@XinWEN2001](https://x.com/XinWEN2001/status/2128344668639490190).
-- World-grounded 3D capture powered at runtime on Colab by [zju3dv/GVHMR](https://github.com/zju3dv/GVHMR); 133-keypoint 2D whole-body/hand anchors powered at runtime by [Tau-J/rtmlib](https://github.com/Tau-J/rtmlib) / OpenMMLab RTMPose (Apache-2.0); 104-bone native whitebox mesh powered at runtime by [naver/anny](https://github.com/naver/anny) (Apache-2.0).
+- Default v0.7 `v5-free` 3D whitebox powered at runtime on Colab by [Tau-J/rtmlib](https://github.com/Tau-J/rtmlib) / OpenMMLab RTMPose-WholeBody (Apache-2.0), Google [MediaPipe Pose Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/pose_landmarker) (Apache-2.0), and [naver/anny](https://github.com/naver/anny) 104-bone native mesh (Apache-2.0); optional legacy research capture via [zju3dv/GVHMR](https://github.com/zju3dv/GVHMR).
 - Royalty-free Colab AI BGM powered at runtime by [ACE-Music/ACE-Step-1.5](https://github.com/ACE-Music/ACE-Step-1.5) (MIT).
 
 ### License Boundary
