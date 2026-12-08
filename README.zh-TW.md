@@ -90,9 +90,10 @@ python3 -m chain.cli mcp-config
 
 > 內建 T4 防踩雷：GVHMR 抽完 `.npz` **立刻先備份進 Drive** 才進 Blender（也支援 `RENDER_ONLY_NPZ` 只出骨架）、`STATIC_CAM=0` 遇 `pycolmap` 不相容會自動降級不崩潰，Blender 預設開啟 OptiX/CUDA GPU 去噪（`FAST_T4=1`）。
 
-- **選配 2026 新世代白模升級（`smpl_3d/colab_convert_anny.py`）與 v4 全身＋42 點雙手棚拍管線（`smpl_3d/colab_whitebox_v4_anny.py`）**：
-  - 已有 `.npz` 可用 `smpl_3d/colab_convert_anny.py` 快速升級成 **NAVER ANNY v0.6（Apache 2.0、13,718 頂點、預設免審查網格）**（平均誤差約 9 mm），並用語意滑桿換體型（`--preset fitted | idol_slim | athletic_female | athletic_male | stylized_teen` 或 `--height / --weight / --muscle`）。
-  - 遇到切鏡、走路進場、腳部半出鏡或雙手胸前交疊舞蹈時，可直接跑 v4 世界座標全序列聯合優化管線（`smpl_3d/colab_whitebox_v4_anny.py` + `smpl_3d/blender_studio_anny.py`，完整數學規格見 [`docs/WHITEBOX_V4_MATH.md`](docs/WHITEBOX_V4_MATH.md)）：整合 RTMPose-WholeBody 133 點 SimCC/Hampel 清洗、雙手貼合／平行掌面／球體 SDF 防穿模、65/35 前臂 Swing-Twist 分解與目標體型直接貼地優化，輸出 100% Apache-2.0 ANNY `.npz` 與雕塑棚燈 MP4（支援 `full_body_studio` 與 `match_source_anim` 雙鏡位）。
+- **推薦預設：100% 可商用免註冊純自由引擎（`smpl_3d/colab_whitebox_v5_free.py` — 零 SMPL-X、零 GVHMR）**：
+  - 全鏈條程式碼與模型權重皆為 **Apache-2.0 + MIT**（`RTMPose-WholeBody` 133 點 ＋ `MediaPipe Pose Landmarker Heavy` 3D 骨架先驗 ＋ 閉式公制 PnP 相機俯角水平校正 ＋ 原生 **NAVER ANNY v0.6** 104 骨骼與 42 點雙手直接聯合優化 ＋ `smpl_3d/blender_studio_anny.py`）。**免註冊 MPI 帳號、免上傳 `SMPLX_NEUTRAL.npz`**，開箱即可合法用於商業製作。
+- **選配轉換與研究對照工具（`smpl_3d/colab_convert_anny.py` 與 `smpl_3d/colab_whitebox_v4_anny.py`）**：
+  - 已有 SMPL-X `.npz` 可用 `smpl_3d/colab_convert_anny.py` 快速轉成 **NAVER ANNY v0.6（Apache 2.0、13,718 頂點）**（`--preset fitted | idol_slim | athletic_female | athletic_male | stylized_teen`）；或選用 GVHMR 初值版 v4 研究管線（`smpl_3d/colab_whitebox_v4_anny.py`，數學規格見 [`docs/WHITEBOX_V4_MATH.md`](docs/WHITEBOX_V4_MATH.md)）。
 
 ---
 
@@ -151,7 +152,7 @@ python3 tools/motion_title_card.py \
 
 ```bash
 pip install pytest
-python3 -m pytest -v chain/ smpl_3d/test_motionlock_v03.py smpl_3d/test_anny_backend.py smpl_3d/test_whitebox_v4.py tools/test_showcase_kit.py
+python3 -m pytest -v chain/ smpl_3d/ tools/test_showcase_kit.py
 ```
 
 ---
@@ -166,5 +167,5 @@ python3 -m pytest -v chain/ smpl_3d/test_motionlock_v03.py smpl_3d/test_anny_bac
 
 ### 授權邊界說明（License Boundary）
 - **本專案程式碼與 Skills**：[MIT License](LICENSE)（`blender_*.py` 為透過 `blender --background --python` CLI 外部呼叫之獨立 MIT 腳本，本專案不散佈任何 Blender/GPL 二進位檔或衍生碼）。
-- **v4 匯出之 ANNY `.npz` 網格資產**：**Apache-2.0**（`NAVER Corp. ANNY`，`rig="anny", topology="anny"`，13,718 頂點／27,420 三角面，**零匯出任何 SMPL-X 或 MANO 拓撲、頂點或姿態／體型參數**）。
-- **使用者自備之上游模型權重（`GVHMR` 與 `MPI SMPL-X`）**：本專案**絕不打包或散佈**任何第三方預訓練權重。於 Colab 執行期載入使用者自備之 MPI `SMPLX_*.npz` 與 `zju3dv/GVHMR` 權重作為臨時運動學初值橋樑時，該執行流程仍受上游 MPI SMPL-X 與 GVHMR 非商用研究授權條款約束；如需用於商業製作，請自行向上游權利人（如 Meshcapade）取得商業授權。
+- **100% 可商用預設管線（`smpl_3d/colab_whitebox_v5_free.py`）**：執行期套件、預訓練權重與匯出 `.npz` 網格全數為 **MIT 或 Apache-2.0**（`NAVER Corp. ANNY` 原生 `topology="anny"` Apache-2.0、`OpenMMLab / rtmlib RTMPose-WholeBody` Apache-2.0、`Google MediaPipe Pose Landmarker` Apache-2.0，**全程零接觸任何 SMPL-X、MANO 或 GVHMR 權重**）。
+- **選配研究對照管線（`colab_extract_gvhmr.py` 與 `colab_whitebox_v4_anny.py`）**：本專案絕不打包任何第三方權重。若使用者自行選用上述研究腳本並載入自備之 MPI `SMPLX_*.npz` 與 `zju3dv/GVHMR` 權重，該執行流程仍受上游非商用研究授權條款約束（商業用途請改用預設 `colab_whitebox_v5_free.py` 或自行取得上游商業授權）。

@@ -66,8 +66,16 @@ fi
 upload_file() {
   local src="$1"
   local dst="$2"
-  echo "[v4-e2e] Uploading $(basename "${src}") -> ${dst}"
-  colab upload -s "${SESSION}" "${src}" "${dst}"
+  local attempt
+  for attempt in 1 2 3; do
+    echo "[v4-e2e] Uploading $(basename "${src}") -> ${dst} (try ${attempt}/3)"
+    if colab upload -s "${SESSION}" "${src}" "${dst}"; then
+      return 0
+    fi
+    sleep 3
+  done
+  echo "[v4-e2e] FATAL: Failed to upload ${src} after 3 attempts." >&2
+  return 1
 }
 
 upload_smplx() {
@@ -112,12 +120,30 @@ colab exec -s "${SESSION}" --timeout 1800 \
   --env "FOOT_START_FRAME=${FOOT_START_FRAME}" \
   --env "CAMERA_CUT_WINDOW=${CAMERA_CUT_WINDOW}" \
   --env "ALLOW_AIRBORNE=${ALLOW_AIRBORNE}" \
-  --env "RENDER_SAMPLES=${RENDER_SAMPLES}" \
-  -f "${SMPL_3D_DIR}/colab_whitebox_v4_anny.py"
+  --env "RENDER_SAMPLES=${RENDER_SAMPLES}" <<'PY'
+import subprocess, sys
+p = subprocess.Popen(
+    [sys.executable, "-u", "/content/colab_whitebox_v4_anny.py"],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+    text=True,
+    bufsize=1,
+)
+for line in p.stdout:
+    print(line, end="", flush=True)
+rc = p.wait()
+if rc != 0:
+    raise RuntimeError(f"colab_whitebox_v4_anny.py exited with code {rc}")
+PY
 
 echo "[v4-e2e] Downloading deliverables -> ${OUT_DIR}"
 for fname in hmr4d_results.pt v4_rtmpose_2d.npz diag_v4_opt_overlay.png v4_qa_summary.json motionlock_v4_anny.npz motionlock_v4_anny.mp4; do
   colab download -s "${SESSION}" "/content/${fname}" "${OUT_DIR}/${fname}" || echo "[v4-e2e] WARN: optional/missing ${fname}"
 done
+
+if [[ ! -f "${OUT_DIR}/motionlock_v4_anny.npz" || ! -f "${OUT_DIR}/v4_qa_summary.json" ]]; then
+  echo "[v4-e2e] FATAL: Required deliverables missing in ${OUT_DIR}" >&2
+  exit 1
+fi
 
 echo "[v4-e2e] Completed -> ${OUT_DIR}"

@@ -90,9 +90,10 @@ Extract world-grounded 3D motion (**GVHMR + automatic ground leveling + jump-pre
 
 > Built-in T4 safeguards: `.npz` is saved to Google Drive *before* Blender starts (with a `RENDER_ONLY_NPZ` option), `STATIC_CAM=0` falls back cleanly if Colab's `pycolmap` mismatches, and Blender uses OptiX/CUDA GPU denoising (`FAST_T4=1`).
 
-- **Optional 2026 Body Upgrade (`smpl_3d/colab_convert_anny.py`) & Whole-Body + 42-kpt Hand Studio Pipeline (`smpl_3d/colab_whitebox_v4_anny.py`)**:
-  - Fast post-convert any existing `.npz` to **NAVER ANNY v0.6 (Apache 2.0, `13,718` verts, nipple-free default)** with `smpl_3d/colab_convert_anny.py` (~9 mm PVE) and semantic body sliders (`--preset fitted | idol_slim | athletic_female | athletic_male | stylized_teen`, plus `--height / --weight / --muscle`).
-  - For complex dance, multi-cut cameras, walk-ins, and overlapping hand choreography, run the full v4 gravity-world optimizer (`smpl_3d/colab_whitebox_v4_anny.py` + `smpl_3d/blender_studio_anny.py`, math spec in [`docs/WHITEBOX_V4_MATH.md`](docs/WHITEBOX_V4_MATH.md)): combines RTMPose-WholeBody 133-kpt SimCC/Hampel filtering, two-hand proximity/parallel-palm/SDF physics, 65/35 forearm Swing-Twist, and direct target-preset floor contact optimization into a 100% Apache-2.0 ANNY `.npz` + Cycles studio MP4 (`--cam-mode full_body_studio | match_source_anim`).
+- **Recommended 100% Commercial-Free Engine (`smpl_3d/colab_whitebox_v5_free.py` — Zero SMPL-X, Zero GVHMR, Zero Registration)**:
+  - Runs 100% on **Apache-2.0 + MIT** code and weights (`RTMPose-WholeBody` 133-kpt + `MediaPipe Pose Landmarker Heavy` 3D world prior + closed-form metric PnP / floor-pitch leveling + direct native **NAVER ANNY v0.6** `104`-bone whole-body & 42-kpt hand optimizer + `smpl_3d/blender_studio_anny.py`). No MPI account or `SMPLX_NEUTRAL.npz` upload required — commercial use permitted out of the box.
+- **Optional Research / Post-Convert Tools (`smpl_3d/colab_convert_anny.py` & `smpl_3d/colab_whitebox_v4_anny.py`)**:
+  - Fast post-convert any existing SMPL-X `.npz` to **NAVER ANNY v0.6 (Apache 2.0, `13,718` verts)** with `smpl_3d/colab_convert_anny.py` (`--preset fitted | idol_slim | athletic_female | athletic_male | stylized_teen`), or run the GVHMR-initialized v4 research pipeline (`smpl_3d/colab_whitebox_v4_anny.py`, math spec in [`docs/WHITEBOX_V4_MATH.md`](docs/WHITEBOX_V4_MATH.md)).
 
 ---
 
@@ -151,7 +152,7 @@ All engineering details, benchmarks, and earlier workflows live in [`docs/ARCHIT
 
 ```bash
 pip install pytest
-python3 -m pytest -v chain/ smpl_3d/test_motionlock_v03.py smpl_3d/test_anny_backend.py smpl_3d/test_whitebox_v4.py tools/test_showcase_kit.py
+python3 -m pytest -v chain/ smpl_3d/ tools/test_showcase_kit.py
 ```
 
 ---
@@ -166,5 +167,5 @@ python3 -m pytest -v chain/ smpl_3d/test_motionlock_v03.py smpl_3d/test_anny_bac
 
 ### License Boundary
 - **Repository Source Code & Skills**: [MIT License](LICENSE) (`blender_*.py` scripts are standalone MIT scripts invoked externally via the `blender --background --python` CLI; no Blender/GPL binaries or derived code are distributed here).
-- **Exported v4 ANNY `.npz` Mesh Assets**: **Apache-2.0** (`NAVER Corp. ANNY`, `rig="anny", topology="anny"`, `13,718` vertices / `27,420` triangles — zero SMPL-X or MANO topology, vertices, or pose/shape parameters are exported).
-- **User-Supplied Upstream Weights (`GVHMR` & `MPI SMPL-X`)**: Never bundled or redistributed in this repository. Runtime extraction/bridge stages that load user-supplied MPI `SMPLX_*.npz` and `zju3dv/GVHMR` weights remain subject to their respective upstream non-commercial research licenses unless you hold separate commercial licenses from the upstream rightsholders (e.g., Meshcapade).
+- **100% Commercial-Free Default Pipeline (`smpl_3d/colab_whitebox_v5_free.py`)**: Every runtime dependency, model weight, and exported `.npz` mesh is **MIT or Apache-2.0** (`NAVER Corp. ANNY` native `topology="anny"` Apache-2.0, `OpenMMLab / rtmlib RTMPose-WholeBody` Apache-2.0, `Google MediaPipe Pose Landmarker` Apache-2.0 — zero SMPL-X, MANO, or GVHMR weights touched).
+- **Optional Research Legacy/Bridge Pipelines (`colab_extract_gvhmr.py` & `colab_whitebox_v4_anny.py`)**: Never bundle third-party weights. If you opt into those scripts with your own user-supplied MPI `SMPLX_*.npz` and `zju3dv/GVHMR` weights, those runs remain subject to their respective upstream non-commercial research licenses unless you hold separate commercial licenses (e.g., Meshcapade).

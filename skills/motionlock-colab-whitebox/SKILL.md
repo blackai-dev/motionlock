@@ -98,7 +98,17 @@ python3 /content/motionlock/smpl_3d/colab_extract_gvhmr.py
     --preset idol_slim
   ```
   Then pass `/content/smpl_motion_anny.npz` straight into Step 4 Blender rendering (100% drop-in compatible).
-- **Optional Step 3c — Direct v4 Whole-Body + 42-Keypoint Two-Hand Studio Pipeline (Multi-Cut / Walk-In / Dance Hands)**:
+- **Recommended Commercial-Free One-Shot Pipeline (`smpl_3d/colab_whitebox_v5_free.py` — Zero SMPL-X, Zero GVHMR)**:
+  When the user does not have `SMPLX_NEUTRAL.npz` or needs **100% MIT / Apache-2.0 commercial freedom** (code + weights + mesh), skip `colab_extract_gvhmr.py` entirely and run the direct native ANNY 104-bone pipeline (`RTMPose-WholeBody` 133-kpt + `MediaPipe Pose Landmarker Heavy` 3D + closed-form metric PnP + native `ANNY` `topology="anny"`):
+  ```bash
+  python3 /content/motionlock/smpl_3d/colab_whitebox_v5_free.py \
+    --input "$CLEAN_VIDEO" \
+    --preset idol_slim \
+    --cam-mode full_body_studio \
+    --output-npz /content/motionlock_v5_free_anny.npz \
+    --output-mp4 /content/motionlock_v5_free_anny.mp4
+  ```
+- **Optional Step 3c — Research GVHMR-Bridge v4 Whole-Body + 42-Keypoint Two-Hand Studio Pipeline**:
   When the source clip has half-body-to-full-body shot cuts, walk-ins with cropped feet, or intricate two-hand choreography (clapping, chest-rubbing, wrist flips), run the unified v4 gravity-world optimizer + studio renderer (`docs/WHITEBOX_V4_MATH.md`) to produce a 100% Apache-2.0 native ANNY `.npz` and studio MP4 in one shot:
   ```bash
   python3 /content/motionlock/smpl_3d/colab_whitebox_v4_anny.py \
