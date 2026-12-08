@@ -98,6 +98,18 @@ python3 /content/motionlock/smpl_3d/colab_extract_gvhmr.py
     --preset idol_slim
   ```
   Then pass `/content/smpl_motion_anny.npz` straight into Step 4 Blender rendering (100% drop-in compatible).
+- **Optional Step 3c — Direct v4 Whole-Body + 42-Keypoint Two-Hand Studio Pipeline (Multi-Cut / Walk-In / Dance Hands)**:
+  When the source clip has half-body-to-full-body shot cuts, walk-ins with cropped feet, or intricate two-hand choreography (clapping, chest-rubbing, wrist flips), run the unified v4 gravity-world optimizer + studio renderer (`docs/WHITEBOX_V4_MATH.md`) to produce a 100% Apache-2.0 native ANNY `.npz` and studio MP4 in one shot:
+  ```bash
+  python3 /content/motionlock/smpl_3d/colab_whitebox_v4_anny.py \
+    --input "$CLEAN_VIDEO" \
+    --smplx-model "$SMPLX_NEUTRAL" \
+    --preset idol_slim \
+    --cam-mode full_body_studio \
+    --output-npz /content/motionlock_v4_anny.npz \
+    --output-mp4 /content/motionlock_v4_anny.mp4
+  ```
+  (Use `--cam-mode match_source_anim` to follow the source camera's animated framing 1:1 instead of the locked full-body studio tripod, or `--preset fitted | athletic_female | athletic_male | stylized_teen`.)
 - **`.npz`-only fast exit**: If the user only needs the extracted 3D motion (to download and render locally on a faster desktop GPU), stop here and report `$DRIVE_OUT/smpl_motion_gvhmr.npz` if the Drive copy succeeded, or `/content/smpl_motion_gvhmr.npz` when Drive is not mounted.
 
 ### Step 4: Headless Blender 4.2 Setup + Fast Keyframe QA

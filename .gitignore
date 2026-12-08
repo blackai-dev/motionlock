@@ -4,7 +4,7 @@ out/
 *.mp4
 .DS_Store
 
-# Never commit SMPL / SMPL-X body models or pretrained weights
+# Never commit SMPL / SMPL-X / MANO body models, split chunks, or pretrained weights
 *.pkl
 *.npz
 *.pt
@@ -12,3 +12,6 @@ out/
 *.ckpt
 *.zip
 smplx.part.*
+*smplx*.part.*
+*mano*.part.*
+*.part.[a-z][a-z]

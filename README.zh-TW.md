@@ -90,7 +90,9 @@ python3 -m chain.cli mcp-config
 
 > 內建 T4 防踩雷：GVHMR 抽完 `.npz` **立刻先備份進 Drive** 才進 Blender（也支援 `RENDER_ONLY_NPZ` 只出骨架）、`STATIC_CAM=0` 遇 `pycolmap` 不相容會自動降級不崩潰，Blender 預設開啟 OptiX/CUDA GPU 去噪（`FAST_T4=1`）。
 
-- **選配 2026 新世代白模升級（`smpl_3d/colab_convert_anny.py`）**：可把 2019 SMPL-X（10,475 頂點）一鍵升級成 **NAVER ANNY v0.6（Apache 2.0、13,718 頂點、預設免審查網格）**，肩頸側腰變形更自然（平均誤差約 9 mm），還能用語意滑桿直接換體型（`--preset fitted | idol_slim | athletic_female | athletic_male` 或自訂 `--height / --weight / --muscle`），完全無縫相容現有 Blender 算圖。
+- **選配 2026 新世代白模升級（`smpl_3d/colab_convert_anny.py`）與 v4 全身＋42 點雙手棚拍管線（`smpl_3d/colab_whitebox_v4_anny.py`）**：
+  - 已有 `.npz` 可用 `smpl_3d/colab_convert_anny.py` 快速升級成 **NAVER ANNY v0.6（Apache 2.0、13,718 頂點、預設免審查網格）**（平均誤差約 9 mm），並用語意滑桿換體型（`--preset fitted | idol_slim | athletic_female | athletic_male | stylized_teen` 或 `--height / --weight / --muscle`）。
+  - 遇到切鏡、走路進場、腳部半出鏡或雙手胸前交疊舞蹈時，可直接跑 v4 世界座標全序列聯合優化管線（`smpl_3d/colab_whitebox_v4_anny.py` + `smpl_3d/blender_studio_anny.py`，完整數學規格見 [`docs/WHITEBOX_V4_MATH.md`](docs/WHITEBOX_V4_MATH.md)）：整合 RTMPose-WholeBody 133 點 SimCC/Hampel 清洗、雙手貼合／平行掌面／球體 SDF 防穿模、65/35 前臂 Swing-Twist 分解與目標體型直接貼地優化，輸出 100% Apache-2.0 ANNY `.npz` 與雕塑棚燈 MP4（支援 `full_body_studio` 與 `match_source_anim` 雙鏡位）。
 
 ---
 
@@ -149,7 +151,7 @@ python3 tools/motion_title_card.py \
 
 ```bash
 pip install pytest
-python3 -m pytest -v chain/ smpl_3d/test_motionlock_v03.py tools/test_showcase_kit.py
+python3 -m pytest -v chain/ smpl_3d/test_motionlock_v03.py smpl_3d/test_anny_backend.py smpl_3d/test_whitebox_v4.py tools/test_showcase_kit.py
 ```
 
 ---
@@ -159,7 +161,10 @@ python3 -m pytest -v chain/ smpl_3d/test_motionlock_v03.py tools/test_showcase_k
 - 導演分鏡規則與避坑詞庫精簡自 [Emily2040/seedance-2.0](https://github.com/Emily2040/seedance-2.0)（MIT，見 [`skills/director-prompt-core/references/LICENSE`](skills/director-prompt-core/references/LICENSE)）。
 - 片尾字卡與掃光緩動曲線（`#005`、`#022`、`#024`）移植自 [showheyohtaki/motion-prompt](https://github.com/showheyohtaki/motion-prompt)（MIT）。
 - 720° 綠幕幀庫、180° 背面高速換裝與中段永不歸零緩漂色卡曲線靈感來自 [@XinWEN2001](https://x.com/XinWEN2001/status/2128344668639490190)。
-- Colab 世界座標 3D 動捕執行期串接 [zju3dv/GVHMR](https://github.com/zju3dv/GVHMR)。
+- Colab 世界座標 3D 動捕執行期串接 [zju3dv/GVHMR](https://github.com/zju3dv/GVHMR)；133 點全身與雙手 2D 錨點執行期串接 [Tau-J/rtmlib](https://github.com/Tau-J/rtmlib) / OpenMMLab RTMPose（Apache-2.0）；104 骨骼原生白模網格執行期串接 [naver/anny](https://github.com/naver/anny)（Apache-2.0）。
 - Colab 免授權費 AI 配樂執行期串接 [ACE-Music/ACE-Step-1.5](https://github.com/ACE-Music/ACE-Step-1.5)（MIT）。
 
-本專案以 [MIT License](LICENSE) 釋出。
+### 授權邊界說明（License Boundary）
+- **本專案程式碼與 Skills**：[MIT License](LICENSE)（`blender_*.py` 為透過 `blender --background --python` CLI 外部呼叫之獨立 MIT 腳本，本專案不散佈任何 Blender/GPL 二進位檔或衍生碼）。
+- **v4 匯出之 ANNY `.npz` 網格資產**：**Apache-2.0**（`NAVER Corp. ANNY`，`rig="anny", topology="anny"`，13,718 頂點／27,420 三角面，**零匯出任何 SMPL-X 或 MANO 拓撲、頂點或姿態／體型參數**）。
+- **使用者自備之上游模型權重（`GVHMR` 與 `MPI SMPL-X`）**：本專案**絕不打包或散佈**任何第三方預訓練權重。於 Colab 執行期載入使用者自備之 MPI `SMPLX_*.npz` 與 `zju3dv/GVHMR` 權重作為臨時運動學初值橋樑時，該執行流程仍受上游 MPI SMPL-X 與 GVHMR 非商用研究授權條款約束；如需用於商業製作，請自行向上游權利人（如 Meshcapade）取得商業授權。

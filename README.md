@@ -90,7 +90,9 @@ Extract world-grounded 3D motion (**GVHMR + automatic ground leveling + jump-pre
 
 > Built-in T4 safeguards: `.npz` is saved to Google Drive *before* Blender starts (with a `RENDER_ONLY_NPZ` option), `STATIC_CAM=0` falls back cleanly if Colab's `pycolmap` mismatches, and Blender uses OptiX/CUDA GPU denoising (`FAST_T4=1`).
 
-- **Optional 2026 Body Upgrade (`smpl_3d/colab_convert_anny.py`)**: Swap the 2019 SMPL-X mesh (`10,475` verts) for **NAVER ANNY v0.6 (Apache 2.0, `13,718` verts, nipple-free default)** with cleaner shoulder/torso anatomy (~9 mm PVE) and semantic body sliders (`--preset fitted | idol_slim | athletic_female | athletic_male`, plus `--height / --weight / --muscle`) — 100% drop-in compatible with Blender rendering.
+- **Optional 2026 Body Upgrade (`smpl_3d/colab_convert_anny.py`) & Whole-Body + 42-kpt Hand Studio Pipeline (`smpl_3d/colab_whitebox_v4_anny.py`)**:
+  - Fast post-convert any existing `.npz` to **NAVER ANNY v0.6 (Apache 2.0, `13,718` verts, nipple-free default)** with `smpl_3d/colab_convert_anny.py` (~9 mm PVE) and semantic body sliders (`--preset fitted | idol_slim | athletic_female | athletic_male | stylized_teen`, plus `--height / --weight / --muscle`).
+  - For complex dance, multi-cut cameras, walk-ins, and overlapping hand choreography, run the full v4 gravity-world optimizer (`smpl_3d/colab_whitebox_v4_anny.py` + `smpl_3d/blender_studio_anny.py`, math spec in [`docs/WHITEBOX_V4_MATH.md`](docs/WHITEBOX_V4_MATH.md)): combines RTMPose-WholeBody 133-kpt SimCC/Hampel filtering, two-hand proximity/parallel-palm/SDF physics, 65/35 forearm Swing-Twist, and direct target-preset floor contact optimization into a 100% Apache-2.0 ANNY `.npz` + Cycles studio MP4 (`--cam-mode full_body_studio | match_source_anim`).
 
 ---
 
@@ -149,7 +151,7 @@ All engineering details, benchmarks, and earlier workflows live in [`docs/ARCHIT
 
 ```bash
 pip install pytest
-python3 -m pytest -v chain/ smpl_3d/test_motionlock_v03.py tools/test_showcase_kit.py
+python3 -m pytest -v chain/ smpl_3d/test_motionlock_v03.py smpl_3d/test_anny_backend.py smpl_3d/test_whitebox_v4.py tools/test_showcase_kit.py
 ```
 
 ---
@@ -159,7 +161,10 @@ python3 -m pytest -v chain/ smpl_3d/test_motionlock_v03.py tools/test_showcase_k
 - Directing discipline & trap tables distilled from [Emily2040/seedance-2.0](https://github.com/Emily2040/seedance-2.0) (MIT, see [`skills/director-prompt-core/references/LICENSE`](skills/director-prompt-core/references/LICENSE)).
 - Kinetic title easing/timing specs (`#005`, `#022`, `#024`) ported from [showheyohtaki/motion-prompt](https://github.com/showheyohtaki/motion-prompt) (MIT).
 - 720° green-screen frame-bank, 180° peak-velocity swap, and continuous-drift swatch curve inspired by [@XinWEN2001](https://x.com/XinWEN2001/status/2128344668639490190).
-- World-grounded 3D capture powered at runtime on Colab by [zju3dv/GVHMR](https://github.com/zju3dv/GVHMR).
+- World-grounded 3D capture powered at runtime on Colab by [zju3dv/GVHMR](https://github.com/zju3dv/GVHMR); 133-keypoint 2D whole-body/hand anchors powered at runtime by [Tau-J/rtmlib](https://github.com/Tau-J/rtmlib) / OpenMMLab RTMPose (Apache-2.0); 104-bone native whitebox mesh powered at runtime by [naver/anny](https://github.com/naver/anny) (Apache-2.0).
 - Royalty-free Colab AI BGM powered at runtime by [ACE-Music/ACE-Step-1.5](https://github.com/ACE-Music/ACE-Step-1.5) (MIT).
 
-Released under the [MIT License](LICENSE).
+### License Boundary
+- **Repository Source Code & Skills**: [MIT License](LICENSE) (`blender_*.py` scripts are standalone MIT scripts invoked externally via the `blender --background --python` CLI; no Blender/GPL binaries or derived code are distributed here).
+- **Exported v4 ANNY `.npz` Mesh Assets**: **Apache-2.0** (`NAVER Corp. ANNY`, `rig="anny", topology="anny"`, `13,718` vertices / `27,420` triangles — zero SMPL-X or MANO topology, vertices, or pose/shape parameters are exported).
+- **User-Supplied Upstream Weights (`GVHMR` & `MPI SMPL-X`)**: Never bundled or redistributed in this repository. Runtime extraction/bridge stages that load user-supplied MPI `SMPLX_*.npz` and `zju3dv/GVHMR` weights remain subject to their respective upstream non-commercial research licenses unless you hold separate commercial licenses from the upstream rightsholders (e.g., Meshcapade).

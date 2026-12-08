@@ -126,10 +126,10 @@ def test_gvhmr_bridge_contract():
 
 
 def test_real_ep11_assets_if_available():
-    smpl_pkl = "/home/vincent/workspace/colab-fpv-studio/assets/ep11_wuxia/SMPL_NEUTRAL.pkl"
-    ep11_npz = "/home/vincent/workspace/colab-fpv-studio/assets/ep11_wuxia/yt_ref/wuxia_13forms_guajian_5s.npz"
+    smpl_pkl = os.environ.get("MOTIONLOCK_TEST_SMPL_PKL", "")
+    ep11_npz = os.environ.get("MOTIONLOCK_TEST_EP11_NPZ", "")
 
-    if os.path.exists(smpl_pkl):
+    if smpl_pkl and os.path.exists(smpl_pkl):
         smpl = load_smpl_model_pkl(smpl_pkl)
         T = 10
         params = {
@@ -145,7 +145,7 @@ def test_real_ep11_assets_if_available():
         assert out["rw_rot"].shape == (T, 3, 3)
         print(f"✅ Real SMPL_NEUTRAL.pkl LBS verified: verts={out['verts'].shape}, faces={out['faces'].shape}")
 
-    if os.path.exists(ep11_npz):
+    if ep11_npz and os.path.exists(ep11_npz):
         d = np.load(ep11_npz)
         _, _, stats = apply_foot_contact_lock(d["verts"], d["joints"], fps=24.0)
         print(f"✅ Real Ep11 NPZ foot-lock smoke test: {stats}")
