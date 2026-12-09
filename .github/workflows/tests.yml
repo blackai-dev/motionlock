@@ -30,8 +30,8 @@ jobs:
       - name: Run full MotionLock v0.4 chain test suite (including failure/timeout/partial-file paths)
         run: python3 -m pytest -v chain/
 
-      - name: Run MotionLock 3D SMPL / ANNY v4 & v5-free math & license guard tests
-        run: python3 -m pytest -v smpl_3d/test_motionlock_v03.py smpl_3d/test_anny_backend.py smpl_3d/test_whitebox_v4.py smpl_3d/test_whitebox_v5_free.py
+      - name: Run MotionLock 3D SMPL / ANNY v4 math & license guard tests
+        run: python3 -m pytest -v smpl_3d/test_motionlock_v03.py smpl_3d/test_anny_backend.py smpl_3d/test_whitebox_v4.py
 
       - name: Run MotionLock v0.5 commercial showcase toolkit tests
         run: python3 -m pytest -v tools/test_showcase_kit.py

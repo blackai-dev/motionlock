@@ -42,11 +42,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
-if _SCRIPT_DIR not in sys.path:
-    sys.path.insert(0, _SCRIPT_DIR)
-if os.path.isdir("/content") and "/content" not in sys.path:
-    sys.path.insert(0, "/content")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from colab_convert_anny import (  # noqa: E402
     PHENOTYPE_KEYS,
     PRESETS,
@@ -665,8 +661,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--static-cam", default=os.environ.get("STATIC_CAM", "1"))
     p.add_argument("--skip-blender", action="store_true", default=os.environ.get("SKIP_BLENDER", "0") == "1")
     p.add_argument("--no-install", action="store_true", help="Skip automatic pip dependency check")
-    if "ipykernel" in sys.modules:
-        return p.parse_known_args()[0]
     return p.parse_args()
 
 
@@ -686,7 +680,7 @@ def main() -> None:
     # Optional Stage 0b: Auto-run GVHMR if cached .pt is absent
     gvhmr_pt = args.gvhmr_pt
     if not os.path.isfile(gvhmr_pt):
-        script_dir = _SCRIPT_DIR
+        script_dir = os.path.dirname(os.path.abspath(__file__))
         ext_candidates = [
             os.path.join(script_dir, "colab_extract_gvhmr.py"),
             "/content/motionlock/smpl_3d/colab_extract_gvhmr.py",
@@ -1674,7 +1668,7 @@ def main() -> None:
             "install-blender-4.2",
         )
 
-    script_dir = _SCRIPT_DIR
+    script_dir = os.path.dirname(os.path.abspath(__file__))
     blender_py_candidates = [
         os.path.join(script_dir, "blender_studio_anny.py"),
         os.path.join(script_dir, "blender_studio_whitemodel_v4.py"),

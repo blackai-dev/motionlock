@@ -6,11 +6,10 @@
 
 **幫 AI 影片鎖住動作與鏡頭——從一支參考實拍片，做出 `>20 秒` 連貫短片或 720° 商業無縫換裝。**
 
-*v0.7 · 支援 macOS / Linux（不支援 Windows）· 免費 Colab T4（`v5-free` 零 SMPL-X）· CLI + MCP + Agent Skills · MIT + Apache-2.0*
+*支援 macOS / Linux（不支援 Windows）· 免費 Colab T4 · CLI + MCP + Agent Skills · MIT 授權*
 
 [English](README.md) · [Colab 一鍵開白模](https://colab.research.google.com/github/blackai-dev/motionlock/blob/main/colab/MotionLock_Whitebox_Agy.ipynb) · [技術架構與實測數據](docs/ARCHITECTURE_AND_BENCHMARKS.md) · [提示詞範本](PROMPTS.md)
 
-[![Release: v0.7](https://img.shields.io/badge/Release-v0.7-2563eb?style=flat-square)](https://github.com/blackai-dev/motionlock/releases/tag/v0.7)
 [![License: MIT](https://img.shields.io/badge/License-MIT-16a34a?style=flat-square)](LICENSE)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/blackai-dev/motionlock/blob/main/colab/MotionLock_Whitebox_Agy.ipynb)
 [![Tests](https://github.com/blackai-dev/motionlock/actions/workflows/tests.yml/badge.svg)](https://github.com/blackai-dev/motionlock/actions/workflows/tests.yml)
@@ -42,7 +41,7 @@ MotionLock 拆成 **3 條獨立工作流**——你需要哪一條就用哪一�
 
 | 你想做什麼？ | 用這裡的哪個工具 | 需要本地 GPU？ | 入口 |
 |---|---|---:|---|
-| **1. 實拍影片轉 3D 動作白模**（餵給 Flow / Muse 轉繪） | 免費 Colab T4（**v0.7 `v5-free`**：零 SMPL-X · RTMPose + MediaPipe + ANNY + Blender 4.2） | **不用** | [看工作流 1](#1-實拍影片--3d-動作白模免費-colab--v07-v5-free) |
+| **1. 實拍影片轉 3D 動作白模**（餵給 Flow / Muse 轉繪） | 免費 Colab T4（`GVHMR + FootLock + Blender 4.2`） | **不用** | [看工作流 1](#1-實拍影片--3d-動作白模免費-colab) |
 | **2. 把短片接成 `>20 秒` 連貫長片**（真尾幀＋預算防爆） | `chain` CLI + Stdio MCP（`gflow` / `muse`） | **不用** | [看工作流 2](#2-多幕串接成-20-秒連貫長片cli--mcp) |
 | **3. 720° 綠幕換裝＋防 PPT 動態片尾字卡**（商業展示） | `tools/` + `director-prompt-core` Skill | **不用** | [看工作流 3](#3-720-綠幕換裝與動態片尾字卡) |
 
@@ -74,27 +73,26 @@ python3 -m chain.cli mcp-config
 ```
 
 內建 4 套 Agent Skills（`skills/`）：
-- [`skills/motionlock-colab-whitebox/`](skills/motionlock-colab-whitebox/SKILL.md) — 在 Colab 內用 `agy` 一條龍出 **v0.7（`v5-free`）** 零 SMPL-X 3D 白模。
+- [`skills/motionlock-colab-whitebox/`](skills/motionlock-colab-whitebox/SKILL.md) — 在 Colab 內用 `agy` 一條龍出 3D 白模。
 - [`skills/motionlock-chain/`](skills/motionlock-chain/SKILL.md) — 多幕 `>20s` 尾幀串接、接縫驗片與無縫剪輯。
 - [`skills/director-prompt-core/`](skills/director-prompt-core/SKILL.md) — 分鏡幾何表、繞鏡避坑詞庫與合規預檢。
 - [`skills/acestep-colab-bgm/`](skills/acestep-colab-bgm/SKILL.md) — 免費 Colab T4 跑 ACE-Step 1.5（MIT）生成指定 BPM／秒數配樂並無損 `-14 LUFS` 混音上片。
 
 ---
 
-## 1. 實拍影片 → 3D 動作白模（免費 Colab · v0.7 `v5-free`）
+## 1. 實拍影片 → 3D 動作白模（免費 Colab）
 
-在**免費 Google Colab T4** 上直接跑完全身＋42 點雙手 3D 動捕與無頭 Blender 4.2 Cycles 360° 繞拍白模——**全程零 SMPL-X、零 GVHMR、免註冊 MPI 帳號**。
+在**免費 Google Colab T4** 上直接跑完世界座標動捕（**GVHMR + 自動地面拉平 + 保跳躍腳部鎖定**）與無頭 Blender 4.2 Cycles 360° 繞拍白模。
 
 1. 點擊開啟：[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/blackai-dev/motionlock/blob/main/colab/MotionLock_Whitebox_Agy.ipynb)，並切到 **執行階段 → T4 GPU**。
-2. 只要把你的參考影片放進 Google Drive（**不需要**註冊或上傳 `SMPLX_NEUTRAL.npz`）。
-3. 執行 **Cell 1** 掛載 Drive 並裝好 Skill，接著可用 Colab 內建的 **Antigravity CLI（`agy`）** 下 `/motionlock-colab-whitebox`，或直接跑 **Cell 3**（`smpl_3d/colab_whitebox_v5_free.py` ＋ `smpl_3d/blender_studio_anny.py`）。
+2. 把你的影片與 `SMPLX_NEUTRAL.npz`（依授權請至 [smpl-x.is.tue.mpg.de](https://smpl-x.is.tue.mpg.de/) 免費註冊下載，本 Repo 不附帶）放進 Google Drive。
+3. 執行 **Cell 1** 掛載 Drive 並裝好 Skill，接著可用 Colab 內建的 **Antigravity CLI（`agy`）** 下 `/motionlock-colab-whitebox`，或直接跑 **Cell 3**。
 
-> 內建 T4 防踩雷：算完骨架會**立刻先備份 `motionlock_v5_free_anny.npz`、`v5_free_qa_summary.json` 與 `diag_v5_free_overlay.png` 進 Drive** 才啟動 Blender（也支援 `RENDER_ONLY_NPZ` 斷點續渲）；內建閉式公制 PnP 相機俯角與地板水平校正防懸空穿地，Blender 預設開啟 OptiX/CUDA GPU 去噪（`FAST_T4=1`）。
+> 內建 T4 防踩雷：GVHMR 抽完 `.npz` **立刻先備份進 Drive** 才進 Blender（也支援 `RENDER_ONLY_NPZ` 只出骨架）、`STATIC_CAM=0` 遇 `pycolmap` 不相容會自動降級不崩潰，Blender 預設開啟 OptiX/CUDA GPU 去噪（`FAST_T4=1`）。
 
-- **v0.7 預設引擎（`smpl_3d/colab_whitebox_v5_free.py` — 100% 可商用免註冊 MIT + Apache-2.0）**：
-  - 全鏈條程式碼與模型權重皆為 **Apache-2.0 + MIT**（`RTMPose-WholeBody` 133 點 ＋ `MediaPipe Pose Landmarker Heavy` 3D 骨架先驗 ＋ 閉式公制 PnP 相機俯角水平校正 ＋ 原生 **NAVER ANNY v0.6** 104 骨骼與 42 點雙手直接聯合優化 ＋ `smpl_3d/blender_studio_anny.py`，內建 `--preset idol_slim | fitted | athletic_female | athletic_male | stylized_teen`）。開箱即可合法用於商業製作。
-- **選配舊版與研究對照管線（`colab_extract_gvhmr.py`、`colab_whitebox_v4_anny.py`、`colab_convert_anny.py`）**：
-  - 保留供學術對照或將既有的 SMPL-X `.npz` 轉成 **NAVER ANNY v0.6（13,718 頂點）**（需自行準備 MPI `SMPLX_NEUTRAL.npz` 與 GVHMR 權重；v4 數學規格見 [`docs/WHITEBOX_V4_MATH.md`](docs/WHITEBOX_V4_MATH.md)）。
+- **選配 2026 新世代白模升級（`smpl_3d/colab_convert_anny.py`）與 v4 全身＋42 點雙手棚拍管線（`smpl_3d/colab_whitebox_v4_anny.py`）**：
+  - 已有 `.npz` 可用 `smpl_3d/colab_convert_anny.py` 快速升級成 **NAVER ANNY v0.6（Apache 2.0、13,718 頂點、預設免審查網格）**（平均誤差約 9 mm），並用語意滑桿換體型（`--preset fitted | idol_slim | athletic_female | athletic_male | stylized_teen` 或 `--height / --weight / --muscle`）。
+  - 遇到切鏡、走路進場、腳部半出鏡或雙手胸前交疊舞蹈時，可直接跑 v4 世界座標全序列聯合優化管線（`smpl_3d/colab_whitebox_v4_anny.py` + `smpl_3d/blender_studio_anny.py`，完整數學規格見 [`docs/WHITEBOX_V4_MATH.md`](docs/WHITEBOX_V4_MATH.md)）：整合 RTMPose-WholeBody 133 點 SimCC/Hampel 清洗、雙手貼合／平行掌面／球體 SDF 防穿模、65/35 前臂 Swing-Twist 分解與目標體型直接貼地優化，輸出 100% Apache-2.0 ANNY `.npz` 與雕塑棚燈 MP4（支援 `full_body_studio` 與 `match_source_anim` 雙鏡位）。
 
 ---
 
@@ -153,7 +151,7 @@ python3 tools/motion_title_card.py \
 
 ```bash
 pip install pytest
-python3 -m pytest -v chain/ smpl_3d/ tools/test_showcase_kit.py
+python3 -m pytest -v chain/ smpl_3d/test_motionlock_v03.py smpl_3d/test_anny_backend.py smpl_3d/test_whitebox_v4.py tools/test_showcase_kit.py
 ```
 
 ---
@@ -163,10 +161,10 @@ python3 -m pytest -v chain/ smpl_3d/ tools/test_showcase_kit.py
 - 導演分鏡規則與避坑詞庫精簡自 [Emily2040/seedance-2.0](https://github.com/Emily2040/seedance-2.0)（MIT，見 [`skills/director-prompt-core/references/LICENSE`](skills/director-prompt-core/references/LICENSE)）。
 - 片尾字卡與掃光緩動曲線（`#005`、`#022`、`#024`）移植自 [showheyohtaki/motion-prompt](https://github.com/showheyohtaki/motion-prompt)（MIT）。
 - 720° 綠幕幀庫、180° 背面高速換裝與中段永不歸零緩漂色卡曲線靈感來自 [@XinWEN2001](https://x.com/XinWEN2001/status/2128344668639490190)。
-- v0.7 預設 `v5-free` 3D 白模執行期串接 [Tau-J/rtmlib](https://github.com/Tau-J/rtmlib) / OpenMMLab RTMPose-WholeBody（Apache-2.0）、Google [MediaPipe Pose Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/pose_landmarker)（Apache-2.0）與 [naver/anny](https://github.com/naver/anny) 104 骨骼原生網格（Apache-2.0）；選配舊版研究對照流程串接 [zju3dv/GVHMR](https://github.com/zju3dv/GVHMR)。
+- Colab 世界座標 3D 動捕執行期串接 [zju3dv/GVHMR](https://github.com/zju3dv/GVHMR)；133 點全身與雙手 2D 錨點執行期串接 [Tau-J/rtmlib](https://github.com/Tau-J/rtmlib) / OpenMMLab RTMPose（Apache-2.0）；104 骨骼原生白模網格執行期串接 [naver/anny](https://github.com/naver/anny)（Apache-2.0）。
 - Colab 免授權費 AI 配樂執行期串接 [ACE-Music/ACE-Step-1.5](https://github.com/ACE-Music/ACE-Step-1.5)（MIT）。
 
 ### 授權邊界說明（License Boundary）
 - **本專案程式碼與 Skills**：[MIT License](LICENSE)（`blender_*.py` 為透過 `blender --background --python` CLI 外部呼叫之獨立 MIT 腳本，本專案不散佈任何 Blender/GPL 二進位檔或衍生碼）。
-- **100% 可商用預設管線（`smpl_3d/colab_whitebox_v5_free.py`）**：執行期套件、預訓練權重與匯出 `.npz` 網格全數為 **MIT 或 Apache-2.0**（`NAVER Corp. ANNY` 原生 `topology="anny"` Apache-2.0、`OpenMMLab / rtmlib RTMPose-WholeBody` Apache-2.0、`Google MediaPipe Pose Landmarker` Apache-2.0，**全程零接觸任何 SMPL-X、MANO 或 GVHMR 權重**）。
-- **選配研究對照管線（`colab_extract_gvhmr.py` 與 `colab_whitebox_v4_anny.py`）**：本專案絕不打包任何第三方權重。若使用者自行選用上述研究腳本並載入自備之 MPI `SMPLX_*.npz` 與 `zju3dv/GVHMR` 權重，該執行流程仍受上游非商用研究授權條款約束（商業用途請改用預設 `colab_whitebox_v5_free.py` 或自行取得上游商業授權）。
+- **v4 匯出之 ANNY `.npz` 網格資產**：**Apache-2.0**（`NAVER Corp. ANNY`，`rig="anny", topology="anny"`，13,718 頂點／27,420 三角面，**零匯出任何 SMPL-X 或 MANO 拓撲、頂點或姿態／體型參數**）。
+- **使用者自備之上游模型權重（`GVHMR` 與 `MPI SMPL-X`）**：本專案**絕不打包或散佈**任何第三方預訓練權重。於 Colab 執行期載入使用者自備之 MPI `SMPLX_*.npz` 與 `zju3dv/GVHMR` 權重作為臨時運動學初值橋樑時，該執行流程仍受上游 MPI SMPL-X 與 GVHMR 非商用研究授權條款約束；如需用於商業製作，請自行向上游權利人（如 Meshcapade）取得商業授權。
