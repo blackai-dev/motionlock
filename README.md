@@ -92,7 +92,49 @@ Extract world-grounded 3D motion (**GVHMR + automatic ground leveling + jump-pre
 
 - **Optional 2026 Body Upgrade (`smpl_3d/colab_convert_anny.py`) & Whole-Body + 42-kpt Hand Studio Pipeline (`smpl_3d/colab_whitebox_v4_anny.py`)**:
   - Fast post-convert any existing `.npz` to **NAVER ANNY v0.6 (Apache 2.0, `13,718` verts, nipple-free default)** with `smpl_3d/colab_convert_anny.py` (~9 mm PVE) and semantic body sliders (`--preset fitted | idol_slim | athletic_female | athletic_male | stylized_teen`, plus `--height / --weight / --muscle`).
-  - For complex dance, multi-cut cameras, walk-ins, and overlapping hand choreography, run the full v4 gravity-world optimizer (`smpl_3d/colab_whitebox_v4_anny.py` + `smpl_3d/blender_studio_anny.py`, math spec in [`docs/WHITEBOX_V4_MATH.md`](docs/WHITEBOX_V4_MATH.md)): combines RTMPose-WholeBody 133-kpt SimCC/Hampel filtering, two-hand proximity/parallel-palm/SDF physics, 65/35 forearm Swing-Twist, and direct target-preset floor contact optimization into a 100% Apache-2.0 ANNY `.npz` + Cycles studio MP4 (`--cam-mode full_body_studio | match_source_anim`).
+  - For complex dance, multi-cut cameras, walk-ins, and overlapping hand choreography, run the full v4 gravity-world optimizer (`smpl_3d/colab_whitebox_v4_anny.py` + `smpl_3d/blender_studio_anny.py`, math spec in [`docs/WHITEBOX_V4_MATH.md`](docs/WHITEBOX_V4_MATH.md)): combines RTMPose-WholeBody 133-kpt SimCC/Hampel filtering, two-hand proximity/parallel-palm/SDF physics, 65/35 forearm Swing-Twist, and direct target-preset floor contact optimization into a 100% Apache-2.0 ANNY `.npz` + Cycles studio MP4.
+
+#### How the 3-Stage Decoupled Pipeline Works (Why `.npz` Only Runs Once)
+
+Motion capture (**Stage 1**) and studio rendering (**Stage 2**) are completely decoupled via the reusable `.npz` geometry file. Changing mannequin color, faceless egg-head, seamless cyclorama, or camera framing/follow **never requires re-extracting 3D pose**:
+
+```mermaid
+flowchart TD
+    SRC["Source Video (.mp4)"] --> S1
+
+    subgraph S1["Stage 1: 3D Motion Extraction (Colab GPU — run once)"]
+        direction TB
+        E1["smpl_3d/colab_extract_gvhmr.py
+        GVHMR coarse 3D motion (.pt)"]
+        E2["smpl_3d/colab_whitebox_v4_anny.py
+        RTMPose 133-kpt (42-kpt hands) + FootLock
+        World-grounded optimization -> NAVER ANNY mesh"]
+        E1 --> E2
+    end
+
+    S1 --> NPZ["Reusable 3D Geometry (.npz)
+    verts (T x 13718 x 3) · faces · root_traj · cam_loc/rot_anim"]
+    NPZ --> S2
+
+    subgraph S2["Stage 2: Virtual Studio Render (Colab GPU — re-render anytime)"]
+        direction TB
+        B1["smpl_3d/blender_studio_anny.py (Blender 4.2 Cycles)
+        MANNEQUIN_COLOR = clay | cobalt | crimson | white
+        FACELESS_EGG_HEAD = 0 | 1 (anti-ID-drift)
+        FLOOR_MODE = grid | cyclorama (seamless sweep)
+        CAM_MODE = full_body_studio | three_quarter_studio | match_source_anim
+        STUDIO_CAM_FOLLOW = smooth | pan | lock"]
+    end
+
+    S2 --> WM["Studio White-Model Video (.mp4)
+    Full-body or native 3/4 portrait, centered"]
+    WM --> S3["Stage 3: AI Video Restyle (Google Flow / HappyWan / Seedance)
+    White-Model .mp4 + @character + @scene + 5-block template"]
+    S3 --> FINAL["Final Commercial / Dance Video (.mp4)"]
+```
+
+- **One-command Colab runner**: [`smpl_3d/scripts/run_colab_v4.sh`](smpl_3d/scripts/run_colab_v4.sh) (auto A100 → L4 → T4 fallback + guaranteed VM teardown).
+- **Commercial 5-block restyle prompt template**: [`skills/director-prompt-core/references/whitemodel-restyle-template.md`](skills/director-prompt-core/references/whitemodel-restyle-template.md).
 
 ---
 
@@ -151,7 +193,7 @@ All engineering details, benchmarks, and earlier workflows live in [`docs/ARCHIT
 
 ```bash
 pip install pytest
-python3 -m pytest -v chain/ smpl_3d/test_motionlock_v03.py smpl_3d/test_anny_backend.py smpl_3d/test_whitebox_v4.py tools/test_showcase_kit.py
+python3 -m pytest -v chain/ smpl_3d/test_motionlock_v03.py smpl_3d/test_anny_backend.py smpl_3d/test_whitebox_v4.py smpl_3d/test_blender_studio_anny.py tools/test_showcase_kit.py
 ```
 
 ---

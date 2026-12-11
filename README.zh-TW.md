@@ -92,7 +92,49 @@ python3 -m chain.cli mcp-config
 
 - **選配 2026 新世代白模升級（`smpl_3d/colab_convert_anny.py`）與 v4 全身＋42 點雙手棚拍管線（`smpl_3d/colab_whitebox_v4_anny.py`）**：
   - 已有 `.npz` 可用 `smpl_3d/colab_convert_anny.py` 快速升級成 **NAVER ANNY v0.6（Apache 2.0、13,718 頂點、預設免審查網格）**（平均誤差約 9 mm），並用語意滑桿換體型（`--preset fitted | idol_slim | athletic_female | athletic_male | stylized_teen` 或 `--height / --weight / --muscle`）。
-  - 遇到切鏡、走路進場、腳部半出鏡或雙手胸前交疊舞蹈時，可直接跑 v4 世界座標全序列聯合優化管線（`smpl_3d/colab_whitebox_v4_anny.py` + `smpl_3d/blender_studio_anny.py`，完整數學規格見 [`docs/WHITEBOX_V4_MATH.md`](docs/WHITEBOX_V4_MATH.md)）：整合 RTMPose-WholeBody 133 點 SimCC/Hampel 清洗、雙手貼合／平行掌面／球體 SDF 防穿模、65/35 前臂 Swing-Twist 分解與目標體型直接貼地優化，輸出 100% Apache-2.0 ANNY `.npz` 與雕塑棚燈 MP4（支援 `full_body_studio` 與 `match_source_anim` 雙鏡位）。
+  - 遇到切鏡、走路進場、腳部半出鏡或雙手胸前交疊舞蹈時，可直接跑 v4 世界座標全序列聯合優化管線（`smpl_3d/colab_whitebox_v4_anny.py` + `smpl_3d/blender_studio_anny.py`，完整數學規格見 [`docs/WHITEBOX_V4_MATH.md`](docs/WHITEBOX_V4_MATH.md)）：整合 RTMPose-WholeBody 133 點 SimCC/Hampel 清洗、雙手貼合／平行掌面／球體 SDF 防穿模、65/35 前臂 Swing-Twist 分解與目標體型直接貼地優化，輸出 100% Apache-2.0 ANNY `.npz` 與雕塑棚燈 MP4。
+
+#### 三段式解耦架構（為什麼 `.npz` 只需抽一次）
+
+**Stage 1（抽 3D 動作）**與 **Stage 2（進攝影棚算圖）**透過 `.npz` 幾何檔完全解耦。想換白模顏色、無臉平滑蛋頭、無縫灰棚，或切換全身／3/4 半身跟拍鏡位，**完全不必重跑姿態估計**：
+
+```mermaid
+flowchart TD
+    SRC["原始實拍影片 (.mp4)"] --> S1
+
+    subgraph S1["Stage 1: 抽 3D 動作 (Colab GPU — 只需跑一次)"]
+        direction TB
+        E1["smpl_3d/colab_extract_gvhmr.py
+        GVHMR 粗抓 3D 骨架 (.pt)"]
+        E2["smpl_3d/colab_whitebox_v4_anny.py
+        RTMPose 133點 (雙手42點) + FootLock
+        世界座標聯合最佳化 -> NAVER ANNY 3D 網格"]
+        E1 --> E2
+    end
+
+    S1 --> NPZ["可重複使用 3D 幾何檔 (.npz)
+    verts (T x 13718 x 3) · faces · root_traj · cam_loc/rot_anim"]
+    NPZ --> S2
+
+    subgraph S2["Stage 2: 虛擬攝影棚算圖 (Colab GPU — 隨時換設定重拍)"]
+        direction TB
+        B1["smpl_3d/blender_studio_anny.py (Blender 4.2 Cycles)
+        MANNEQUIN_COLOR = clay | cobalt | crimson | white
+        FACELESS_EGG_HEAD = 0 | 1 (無臉蛋頭防串臉)
+        FLOOR_MODE = grid | cyclorama (無縫灰棚)
+        CAM_MODE = full_body_studio | three_quarter_studio | match_source_anim
+        STUDIO_CAM_FOLLOW = smooth | pan | lock (平滑跟拍)"]
+    end
+
+    S2 --> WM["棚拍白模影片 (.mp4)
+    全身或原生 3/4 半身、全程置中"]
+    WM --> S3["Stage 3: AI 影片二創換皮 (Google Flow / HappyWan / Seedance)
+    白模 .mp4 + @角色圖 + @場景圖 + 5 段式提示詞模板"]
+    S3 --> FINAL["最終真人 / 商業成片 (.mp4)"]
+```
+
+- **一鍵 Colab 執行腳本**：[`smpl_3d/scripts/run_colab_v4.sh`](smpl_3d/scripts/run_colab_v4.sh)（自動 A100 → L4 → T4 降級並保證關機釋放）。
+- **商業級 5 段式白模二創提示詞模板**：[`skills/director-prompt-core/references/whitemodel-restyle-template.md`](skills/director-prompt-core/references/whitemodel-restyle-template.md)。
 
 ---
 
@@ -151,7 +193,7 @@ python3 tools/motion_title_card.py \
 
 ```bash
 pip install pytest
-python3 -m pytest -v chain/ smpl_3d/test_motionlock_v03.py smpl_3d/test_anny_backend.py smpl_3d/test_whitebox_v4.py tools/test_showcase_kit.py
+python3 -m pytest -v chain/ smpl_3d/test_motionlock_v03.py smpl_3d/test_anny_backend.py smpl_3d/test_whitebox_v4.py smpl_3d/test_blender_studio_anny.py tools/test_showcase_kit.py
 ```
 
 ---
