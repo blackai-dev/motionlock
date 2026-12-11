@@ -9,8 +9,13 @@ License Note:
   Blender source code are distributed in this repository.
 
 Camera Modes (`CAM_MODE`):
-  - `full_body_studio` (default): Clean full-body studio tripod camera centered on the dancer's
-    world XY footprint so both Z=0 floor contact shadows and overhead gestures stay inside frame.
+  - `full_body_studio` (default): Clean full-body studio camera centered on the dancer so both Z=0
+    floor contact shadows and overhead gestures stay inside frame. Uses `STUDIO_CAM_FOLLOW=smooth`
+    by default (smooth Gaussian dolly follow along world XY) to eliminate multi-second horizontal
+    drift while preserving natural quick dance sway; set `STUDIO_CAM_FOLLOW=lock` for a fixed tripod
+    or `pan` for a fixed tripod that smoothly pans horizontally.
+  - `three_quarter_studio`: Native thigh-up 3/4 portrait studio framing (50mm lens + smooth follow)
+    ideal for close-up AI video restyle without post-crop blur or edge clipping.
   - `match_source_anim`: Drives the camera per-frame from exported world-space animated extrinsics
     `(cam_loc_anim, cam_rot_anim)` matching the source video's exact perspective and shot cuts.
 """
@@ -35,7 +40,9 @@ RES_H = int(os.environ.get("RES_H", "1280"))
 FPS = int(os.environ.get("FPS", "30"))
 RENDER_SAMPLES = int(os.environ.get("RENDER_SAMPLES", "16"))
 SUBSURF_LEVELS = int(os.environ.get("SUBSURF_LEVELS", "0"))
-CAM_MODE = os.environ.get("CAM_MODE", "full_body_studio")  # full_body_studio | match_source_anim
+CAM_MODE = os.environ.get("CAM_MODE", "full_body_studio").strip().lower()  # full_body_studio | three_quarter_studio | match_source_anim
+STUDIO_CAM_FOLLOW = os.environ.get("STUDIO_CAM_FOLLOW", "smooth").strip().lower()  # smooth | pan | lock
+STUDIO_CAM_SMOOTH_SEC = float(os.environ.get("STUDIO_CAM_SMOOTH_SEC", "0.6"))
 ONLY_FRAMES = os.environ.get("ONLY_FRAMES", "").strip()
 USE_MOTION_BLUR = os.environ.get("USE_MOTION_BLUR", "0") in ("1", "true", "yes")
 # Commercial Pro Mannequin Controls (100% opt-in; defaults keep v0.6 behavior unchanged):
@@ -69,6 +76,142 @@ def resolve_mannequin_rgb(color_name: str = "clay"):
         except ValueError:
             pass
     return MANNEQUIN_PALETTE["clay"]
+
+
+def normalize_follow_mode(mode: str = "smooth") -> str:
+    """Normalize STUDIO_CAM_FOLLOW env value to 'smooth', 'pan', or 'lock'."""
+    key = (mode or "smooth").strip().lower()
+    if key in ("lock", "0", "false", "no", "static", "tripod"):
+        return "lock"
+    if key in ("pan", "swivel"):
+        return "pan"
+    return "smooth"
+
+
+def _gaussian_smooth_1d(signal: np.ndarray, sigma_frames: float) -> np.ndarray:
+    """Pure-NumPy edge-padded 1D Gaussian low-pass filter (no scipy required in Blender Python)."""
+    arr = np.asarray(signal, dtype=np.float64).ravel()
+    n = len(arr)
+    if n <= 1 or sigma_frames <= 0.0:
+        return arr.astype(np.float32)
+    rad = max(1, int(math.ceil(3.0 * float(sigma_frames))))
+    xs = np.arange(-rad, rad + 1, dtype=np.float64)
+    kernel = np.exp(-0.5 * (xs / float(sigma_frames)) ** 2)
+    kernel /= float(kernel.sum())
+    padded = np.pad(arr, rad, mode="edge")
+    return np.convolve(padded, kernel, mode="valid").astype(np.float32)
+
+
+def compute_studio_cam_trajectory(
+    root_traj: np.ndarray,
+    verts: np.ndarray = None,
+    fps: float = 30.0,
+    cam_mode: str = "full_body_studio",
+    follow_mode: str = "smooth",
+    smooth_sec: float = 0.6,
+    res_w: int = 720,
+    res_h: int = 1280,
+):
+    """Compute per-frame studio camera locations, aim targets, and focal length.
+
+    Eliminates horizontal/depth drift when a dancer walks across world coordinates while the
+    original handheld camera tracked them, preserving natural short-window hip/step sway.
+
+    Returns:
+        (cam_locs, cam_targets, lens_mm, info) where cam_locs and cam_targets have shape (T, 3).
+    """
+    rt = np.asarray(root_traj, dtype=np.float32)
+    if rt.ndim != 2 or rt.shape[1] != 3 or len(rt) == 0:
+        raise ValueError(f"root_traj must have shape (T, 3), got {rt.shape}")
+    T = len(rt)
+    mode_c = (cam_mode or "full_body_studio").strip().lower()
+    mode_f = normalize_follow_mode(follow_mode)
+    aspect = float(res_w) / max(1.0, float(res_h))
+
+    cx = float(np.median(rt[:, 0]))
+    cy = float(np.median(rt[:, 1]))
+    sigma_frames = max(0.0, float(smooth_sec) * max(1.0, float(fps)))
+    track_x = _gaussian_smooth_1d(rt[:, 0], sigma_frames) if mode_f != "lock" else np.full(T, cx, dtype=np.float32)
+    track_y = _gaussian_smooth_1d(rt[:, 1], sigma_frames) if mode_f == "smooth" else np.full(T, cy, dtype=np.float32)
+
+    if verts is not None:
+        v = np.asarray(verts, dtype=np.float32)
+        h_p95 = float(np.percentile(np.max(v[:, :, 2], axis=1), 95.0))
+        if mode_f == "lock":
+            x_hi = float(np.percentile(v[:, :, 0].max(axis=1), 98.0))
+            x_lo = float(np.percentile(v[:, :, 0].min(axis=1), 2.0))
+            x_span = x_hi - x_lo
+            x_span_90 = float(np.percentile(v[:, :, 0].max(axis=1), 95.0) - np.percentile(v[:, :, 0].min(axis=1), 5.0))
+            y_min_rel = float(np.percentile(v[:, :, 1].min(axis=1), 5.0)) - cy
+        else:
+            rel_x = v[:, :, 0] - track_x[:, None]
+            x_span = float(np.percentile(rel_x.max(axis=1), 98.0) - np.percentile(rel_x.min(axis=1), 2.0))
+            x_span_90 = float(np.percentile(rel_x.max(axis=1), 95.0) - np.percentile(rel_x.min(axis=1), 5.0))
+            rel_y = v[:, :, 1] - track_y[:, None]
+            y_min_rel = float(np.percentile(rel_y.min(axis=1), 5.0))
+    else:
+        h_p95 = 1.72
+        x_span = 0.85
+        x_span_90 = 0.78
+        y_min_rel = -0.25
+
+    if mode_c == "three_quarter_studio":
+        lens_mm = 50.0
+        z_bot = 0.35 * h_p95
+        z_top = h_p95 + 0.22
+        h_vis = max(1.32, z_top - z_bot)
+        target_z = z_bot + 0.50 * h_vis
+        cam_z = target_z + 0.06
+        dist_v = h_vis * (lens_mm / 36.0)
+        dist_h = (x_span_90 + 0.18) * (lens_mm / (36.0 * aspect))
+        dist = max(dist_v, dist_h, 1.85)
+        min_clearance = 1.55
+    else:
+        lens_mm = 42.0
+        target_z = 0.88
+        cam_z = 1.08
+        dist_v = max(2.15, h_p95 + 0.32) * (lens_mm / 36.0)
+        dist_h = (x_span + 0.35) * (lens_mm / (36.0 * aspect))
+        dist = max(dist_v, dist_h, 2.75)
+        min_clearance = 2.35
+
+    dist_eff = max(dist, -y_min_rel + min_clearance)
+
+    cam_locs = np.empty((T, 3), dtype=np.float32)
+    cam_targets = np.empty((T, 3), dtype=np.float32)
+    if mode_f == "smooth":
+        cam_locs[:, 0] = track_x
+        cam_locs[:, 1] = track_y - dist_eff
+        cam_locs[:, 2] = cam_z
+        cam_targets[:, 0] = track_x
+        cam_targets[:, 1] = track_y
+        cam_targets[:, 2] = target_z
+    elif mode_f == "pan":
+        cam_locs[:, 0] = cx
+        cam_locs[:, 1] = cy - dist_eff
+        cam_locs[:, 2] = cam_z
+        cam_targets[:, 0] = track_x
+        cam_targets[:, 1] = cy
+        cam_targets[:, 2] = target_z
+    else:  # lock
+        cam_locs[:, 0] = cx
+        cam_locs[:, 1] = cy - dist_eff
+        cam_locs[:, 2] = cam_z
+        cam_targets[:, 0] = cx
+        cam_targets[:, 1] = cy
+        cam_targets[:, 2] = target_z
+
+    info = {
+        "cam_mode": mode_c,
+        "follow_mode": mode_f,
+        "smooth_sec": float(smooth_sec),
+        "lens_mm": float(lens_mm),
+        "dist": float(dist_eff),
+        "h_p95": float(h_p95),
+        "x_span": float(x_span),
+        "max_abs_x_err": float(np.max(np.abs(rt[:, 0] - cam_targets[:, 0]))),
+    }
+    return cam_locs, cam_targets, lens_mm, info
 
 
 def smooth_head_to_faceless_egg(
@@ -366,17 +509,17 @@ def make_cyclorama_mat():
     return mat
 
 
-def build_studio_room(cx: float, cy: float, floor_mode: str = None):
+def build_studio_room(cx: float, cy: float, floor_mode: str = None, x_extent: float = 0.0, y_back_max: float = None):
     mode = (FLOOR_MODE if floor_mode is None else floor_mode).strip().lower()
     if mode == "cyclorama":
         cyc_mat = make_cyclorama_mat()
         # Seamless curved studio L-sweep (floor -> 1.8m bevel curve -> vertical wall)
         verts_c = []
         faces_c = []
-        w_half = 14.0
+        w_half = max(14.0, float(x_extent) + 10.0)
         n_arc = 14
         r_arc = 1.8
-        y_wall = cy + 3.6
+        y_wall = max(cy + 3.6, (float(y_back_max) + 2.6) if y_back_max is not None else (cy + 3.6))
         # Profile points (y, z) from front floor -> curved cove -> top wall
         prof = [(cy - 10.0, 0.0), (y_wall - r_arc, 0.0)]
         for k in range(1, n_arc):
@@ -518,11 +661,10 @@ def main():
 
     cx = float(np.median(root_traj[:, 0]))
     cy = float(np.median(root_traj[:, 1]))
-    h_p95 = float(np.percentile(np.max(verts[:, :, 2], axis=1), 95.0))
-    x_span = float(np.percentile(verts[:, :, 0].max(axis=1), 98.0) - np.percentile(verts[:, :, 0].min(axis=1), 2.0))
-    y_min_d = float(np.percentile(verts[:, :, 1].min(axis=1), 5.0))
+    x_travel = float(np.ptp(root_traj[:, 0]))
+    y_back_max = float(np.max(root_traj[:, 1]))
 
-    build_studio_room(cx=cx, cy=cy)
+    build_studio_room(cx=cx, cy=cy, x_extent=x_travel, y_back_max=y_back_max)
     build_sculptural_lights(cx=cx, cy=cy)
 
     mesh = bpy.data.meshes.new("ANNYWhiteModelMesh")
@@ -546,6 +688,8 @@ def main():
     cam_data.sensor_height = 36.0
 
     use_anim_cam = CAM_MODE == "match_source_anim" and cam_loc_anim is not None and cam_rot_anim is not None
+    studio_cam_locs = None
+    studio_cam_targets = None
     if use_anim_cam:
         if cam_intr is not None:
             _, fy_px, _, src_h = [float(x) for x in cam_intr[:4]]
@@ -554,20 +698,27 @@ def main():
             cam_data.lens = 41.3
         print(f"[BlenderV4] MATCH_SOURCE_ANIM camera: lens={cam_data.lens:.1f}mm, backend={backend}, samples={RENDER_SAMPLES}", flush=True)
     else:
-        lens_mm = 42.0
+        studio_cam_locs, studio_cam_targets, lens_mm, cam_info = compute_studio_cam_trajectory(
+            root_traj=root_traj,
+            verts=verts,
+            fps=float(FPS),
+            cam_mode=CAM_MODE,
+            follow_mode=STUDIO_CAM_FOLLOW,
+            smooth_sec=STUDIO_CAM_SMOOTH_SEC,
+            res_w=RES_W,
+            res_h=RES_H,
+        )
         cam_data.lens = lens_mm
-        aspect = float(RES_W) / float(RES_H)
-        dist_v = (max(2.15, h_p95 + 0.32)) * (lens_mm / 36.0)
-        dist_h = (x_span + 0.35) * (lens_mm / (36.0 * aspect))
-        dist = max(dist_v, dist_h, 2.75)
-        cam_y = min(cy - dist, y_min_d - 2.35)
-        cam_obj.location = Vector((cx, cam_y, 1.08))
-        target = Vector((cx, cy, 0.88))
-        direction = target - cam_obj.location
-        cam_obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+        loc0 = Vector(studio_cam_locs[0].tolist())
+        tgt0 = Vector(studio_cam_targets[0].tolist())
+        cam_obj.location = loc0
+        cam_obj.rotation_euler = (tgt0 - loc0).to_track_quat("-Z", "Y").to_euler()
         print(
-            f"[BlenderV4] FULL_BODY_STUDIO camera: loc=({cx:.2f}, {cam_y:.2f}, 1.08), target=({cx:.2f}, {cy:.2f}, 0.88), "
-            f"lens={lens_mm:.1f}mm, h_p95={h_p95:.2f}m, x_span={x_span:.2f}m, backend={backend}, samples={RENDER_SAMPLES}",
+            f"[BlenderV4] {cam_info['cam_mode'].upper()} camera (follow={cam_info['follow_mode']}, "
+            f"smooth={cam_info['smooth_sec']:.2f}s): loc0=({loc0.x:.2f}, {loc0.y:.2f}, {loc0.z:.2f}), "
+            f"target0=({tgt0.x:.2f}, {tgt0.y:.2f}, {tgt0.z:.2f}), lens={lens_mm:.1f}mm, "
+            f"h_p95={cam_info['h_p95']:.2f}m, x_span={cam_info['x_span']:.2f}m, "
+            f"max_x_err={cam_info['max_abs_x_err']:.3f}m, backend={backend}, samples={RENDER_SAMPLES}",
             flush=True,
         )
 
@@ -586,6 +737,11 @@ def main():
             cam_obj.location = Vector(cam_loc_anim[f].tolist())
             rot_m = Matrix(cam_rot_anim[f].tolist())
             cam_obj.rotation_euler = rot_m.to_euler()
+        elif studio_cam_locs is not None:
+            loc_f = Vector(studio_cam_locs[f].tolist())
+            tgt_f = Vector(studio_cam_targets[f].tolist())
+            cam_obj.location = loc_f
+            cam_obj.rotation_euler = (tgt_f - loc_f).to_track_quat("-Z", "Y").to_euler()
         scene.frame_set(f)
         scene.render.filepath = os.path.join(OUT_DIR, f"frame_{f:04d}.png")
         bpy.ops.render.render(write_still=True)

@@ -6,6 +6,8 @@ import pytest
 
 from smpl_3d.blender_studio_anny import (
     MANNEQUIN_PALETTE,
+    compute_studio_cam_trajectory,
+    normalize_follow_mode,
     resolve_mannequin_rgb,
     smooth_head_to_faceless_egg,
 )
@@ -89,3 +91,65 @@ def test_smooth_head_to_faceless_egg_flattens_nose_and_preserves_body():
     span_before = float(verts_seq[0, :offset, 0].max() - verts_seq[0, :offset, 0].min())
     span_after = float(out[0, :offset, 0].max() - out[0, :offset, 0].min())
     assert span_after / span_before > 0.92, f"Head shrank excessively: {span_after}/{span_before}"
+
+
+def test_normalize_follow_mode():
+    assert normalize_follow_mode("smooth") == "smooth"
+    assert normalize_follow_mode("1") == "smooth"
+    assert normalize_follow_mode("pan") == "pan"
+    assert normalize_follow_mode("lock") == "lock"
+    assert normalize_follow_mode("0") == "lock"
+    assert normalize_follow_mode("false") == "lock"
+
+
+def test_studio_cam_smooth_follow_eliminates_drift_and_preserves_sway():
+    # Simulate 15s @ 30fps dancer drifting -0.65m left + 0.05m fast hip sway (1.5 Hz)
+    T = 450
+    t = np.arange(T, dtype=np.float32) / 30.0
+    drift_x = -0.65 * (t / 15.0)
+    sway_x = 0.05 * np.sin(2.0 * np.pi * 1.5 * t)
+    root_traj = np.stack([drift_x + sway_x, -0.30 * (t / 15.0), np.full(T, 0.95, dtype=np.float32)], axis=1)
+
+    locs_s, tgts_s, lens_s, info_s = compute_studio_cam_trajectory(
+        root_traj, fps=30.0, cam_mode="full_body_studio", follow_mode="smooth", smooth_sec=0.6
+    )
+    locs_l, tgts_l, _, info_l = compute_studio_cam_trajectory(
+        root_traj, fps=30.0, cam_mode="full_body_studio", follow_mode="lock"
+    )
+    assert locs_s.shape == (T, 3) and tgts_s.shape == (T, 3)
+    assert lens_s == pytest.approx(42.0)
+    # Smooth follow keeps end-of-clip centered within ~5cm vs locked tripod >30cm drift
+    assert abs(float(root_traj[-1, 0] - tgts_s[-1, 0])) < 0.06
+    assert info_s["max_abs_x_err"] < 0.08
+    assert info_l["max_abs_x_err"] > 0.30
+    # Smooth camera stays parallel (dolly): cam_x == target_x every frame
+    np.testing.assert_allclose(locs_s[:, 0], tgts_s[:, 0], atol=1e-6)
+    # Fast hip sway is damped on camera trajectory (camera does not jitter with every hip shake)
+    assert float(np.std(np.diff(locs_s[:, 0]))) < 0.2 * float(np.std(np.diff(root_traj[:, 0])))
+
+
+def test_studio_cam_pan_and_three_quarter_and_single_frame():
+    T = 120
+    t = np.arange(T, dtype=np.float32) / 30.0
+    root_traj = np.stack([-0.5 * (t / 4.0), np.zeros(T, dtype=np.float32), np.full(T, 0.95, dtype=np.float32)], axis=1)
+
+    # Pan mode: tripod location stays constant while target tracks X
+    locs_p, tgts_p, _, _ = compute_studio_cam_trajectory(root_traj, follow_mode="pan")
+    np.testing.assert_allclose(locs_p, locs_p[0:1].repeat(T, axis=0), atol=1e-6)
+    assert float(tgts_p[-1, 0]) < float(tgts_p[0, 0]) - 0.35
+
+    # Three-quarter portrait framing: tighter 50mm lens, higher chest-level target, closer distance
+    locs_3q, tgts_3q, lens_3q, info_3q = compute_studio_cam_trajectory(
+        root_traj, cam_mode="three_quarter_studio", follow_mode="smooth"
+    )
+    locs_fb, tgts_fb, _, info_fb = compute_studio_cam_trajectory(
+        root_traj, cam_mode="full_body_studio", follow_mode="smooth"
+    )
+    assert lens_3q == pytest.approx(50.0)
+    assert float(tgts_3q[0, 2]) > float(tgts_fb[0, 2]) + 0.25
+    assert info_3q["dist"] < info_fb["dist"]
+
+    # Single-frame edge case must not crash
+    locs_1, tgts_1, _, _ = compute_studio_cam_trajectory(root_traj[:1], follow_mode="smooth")
+    assert locs_1.shape == (1, 3) and np.isfinite(locs_1).all() and np.isfinite(tgts_1).all()
+
