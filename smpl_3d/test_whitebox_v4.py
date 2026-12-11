@@ -201,3 +201,37 @@ def test_apache2_export_license_guard_blocks_smplx_leak():
             "faces": np.zeros((20908, 3), dtype=np.int32),
         }
         v4.validate_apache2_anny_export_payload(smplx_mesh)
+
+
+def test_cervical_anatomy_barrier_allows_natural_pose_and_blocks_chin_burial_or_exorcist_yaw():
+    """Verify cervical ROM barrier is zero for natural dance head turns and strongly penalizes impossible angles."""
+    torch = pytest.importorskip("torch")
+
+    def _rot(axis, deg):
+        rv = np.zeros((1, 3), dtype=np.float32)
+        rv[0, axis] = np.radians(deg)
+        return torch.from_numpy(v4.rotvec_to_rotmat_np(rv).astype(np.float32))
+
+    eye = _rot(0, 0.0)
+    # 1. Neutral and natural dance poses (25 deg chin-down, 45 deg yaw, 20 deg roll) -> zero penalty
+    assert float(v4.cervical_anatomy_barrier_loss(eye, eye)) == pytest.approx(0.0, abs=1e-7)
+    assert float(v4.cervical_anatomy_barrier_loss(_rot(0, 15.0), _rot(0, 12.0))) == pytest.approx(0.0, abs=1e-6)
+    assert float(v4.cervical_anatomy_barrier_loss(_rot(1, 25.0), _rot(1, 25.0))) == pytest.approx(0.0, abs=1e-6)
+    assert float(v4.cervical_anatomy_barrier_loss(_rot(2, 12.0), _rot(2, 10.0))) == pytest.approx(0.0, abs=1e-6)
+
+    # 2. Chin buried into chest (+75 deg combined forward pitch) -> strong penalty
+    loss_chin = float(v4.cervical_anatomy_barrier_loss(_rot(0, 40.0), _rot(0, 35.0)))
+    assert loss_chin > 0.4
+
+    # 3. Head flung backward (-75 deg combined extension) -> strong penalty
+    loss_back = float(v4.cervical_anatomy_barrier_loss(_rot(0, -40.0), _rot(0, -35.0)))
+    assert loss_back > 0.4
+
+    # 4. Exorcist yaw (150 deg turn relative to upper chest) -> strong penalty
+    loss_yaw = float(v4.cervical_anatomy_barrier_loss(_rot(1, 75.0), _rot(1, 75.0)))
+    assert loss_yaw > 1.5
+
+    # 5. Extreme ear-to-shoulder roll (60 deg) -> nonzero penalty
+    loss_roll = float(v4.cervical_anatomy_barrier_loss(_rot(2, 30.0), _rot(2, 30.0)))
+    assert loss_roll > 0.15
+

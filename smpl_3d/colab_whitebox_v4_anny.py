@@ -238,6 +238,39 @@ def decompose_forearm_swing_twist_np(
     return R_elb_new.astype(R_elb.dtype), R_wri_new.astype(R_wri.dtype)
 
 
+def cervical_anatomy_barrier_loss(R_neck, R_head):
+    """
+    Anatomical cervical-spine (neck + head) ROM barrier in SMPL-X local bone frame
+    (+X = left, +Y = up, +Z = forward). Works on PyTorch tensors of shape (..., 3, 3).
+
+    Prevents:
+      - Chin buried into chest (excessive forward pitch > ~38 deg)
+      - Head flung backward past physiological extension (> ~38 deg)
+      - Exorcist axial yaw (> ~65 deg total relative to upper chest)
+      - Extreme lateral roll (> ~32 deg) or split-joint twisting where neck and head
+        oppose or stack past human limits.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    R_nh = torch.matmul(R_neck, R_head)
+    # 1. Total neck+head forward pitch (chin down: R_nh[..., 2, 1] > +sin(38°)=0.616, R_nh[..., 1, 2] < -0.616)
+    #    and backward extension (look up: R_nh[..., 2, 1] < -sin(38°)=-0.616, R_nh[..., 1, 2] > +0.616)
+    p_fwd = F.relu(R_nh[..., 2, 1] - 0.60) ** 2 + F.relu(-0.60 - R_nh[..., 1, 2]) ** 2
+    p_bwd = F.relu(-0.60 - R_nh[..., 2, 1]) ** 2 + F.relu(R_nh[..., 1, 2] - 0.60) ** 2
+    # 2. Lateral roll (ear-to-shoulder: |R_nh[..., 0, 1]| <= sin(32°)=0.53)
+    p_roll = F.relu(torch.abs(R_nh[..., 0, 1]) - 0.53) ** 2
+    # 3. Head uprightness (prevents combined pitch+roll folding head into torso: R_nh[..., 1, 1] >= cos(42°)=0.74)
+    p_up = F.relu(0.74 - R_nh[..., 1, 1]) ** 2
+    # 4. Axial yaw bound (total face-forward component R_nh[..., 2, 2] >= cos(68°)=0.37; blocks >68° exorcist turns)
+    p_yaw = F.relu(0.37 - R_nh[..., 2, 2]) ** 2
+    # 5. Per-joint neck & head individual cone limits (each joint <= ~45° total angle => cos(theta) >= 0.707)
+    tr_n = 0.5 * (R_neck[..., 0, 0] + R_neck[..., 1, 1] + R_neck[..., 2, 2] - 1.0)
+    tr_h = 0.5 * (R_head[..., 0, 0] + R_head[..., 1, 1] + R_head[..., 2, 2] - 1.0)
+    p_each = F.relu(0.72 - tr_n) ** 2 + F.relu(0.72 - tr_h) ** 2
+    return (p_fwd + p_bwd + p_roll + p_up + p_yaw + p_each).mean()
+
+
 def decompose_gvhmr_world_and_extrinsics(
     R_go_gl: np.ndarray,
     tr_gl: np.ndarray,
@@ -999,6 +1032,9 @@ def main() -> None:
         prior_w_bp[:, leg_j] = leg_prior_t
     for arm_j in [15, 16, 17, 18, 19, 20]:
         prior_w_bp[:, arm_j] = 0.004 * (1.0 - arm_bad)
+    # Keep cervical joints (SMPL-X j=12 neck -> bp idx 11, j=15 head -> bp idx 14) loosely coupled to
+    # noisy GVHMR priors so the anatomical cervical barrier can cleanly override chin-in-chest / >90° yaw hallucinations.
+    prior_w_bp[:, [11, 14]] = 0.008
 
     cam_d2_gate = torch.ones((T - 2, 1), device=device, dtype=dtype)
     for ca, cb in cut_windows:
@@ -1090,13 +1126,16 @@ def main() -> None:
     torso_pair_mask[15, [3, 6]] = 0.25
     torso_pair_mask[n_arm_1 + 15, [3, 6]] = 0.25
 
-    # Joint-split anti-teleport wall: tight on torso/legs (kills depth flips), generous on elbows/wrists (preserves pops/punches)
+    # Joint-split anti-teleport wall: tight on torso/legs/neck/head (kills depth flips & head whip), generous on elbows/wrists
     om_thresh_22 = torch.full((1, 22), 0.38 * s_fps, device=device, dtype=dtype)
     om_thresh_22[:, [18, 19, 20, 21]] = 0.62 * s_fps
+    om_thresh_22[:, [12, 15]] = 0.16 * s_fps
     al_thresh_22 = torch.full((1, 22), 0.32 * s_fps2, device=device, dtype=dtype)
     al_thresh_22[:, [18, 19, 20, 21]] = 0.55 * s_fps2
+    al_thresh_22[:, [12, 15]] = 0.12 * s_fps2
     jd2_thresh_22 = torch.full((1, 22), 0.040 * s_fps2, device=device, dtype=dtype)
     jd2_thresh_22[:, [18, 19, 20, 21]] = 0.105 * s_fps2
+    jd2_thresh_22[:, [12, 15]] = 0.025 * s_fps2
 
     img_scale = float(H_vid)
 
@@ -1278,6 +1317,7 @@ def main() -> None:
         alpha = omega[1:] - omega[:-1]
         j_rot_lam = torch.ones((1, 22), device=device, dtype=dtype)
         j_rot_lam[:, [1, 2, 4, 5]] = 1.8
+        j_rot_lam[:, [12, 15]] = 2.6
         j_rot_lam[:, [18, 19, 20, 21]] = 1.6
         j_rot_lam[:, [7, 8, 10, 11]] = 1.5
         loss_rot_pop = (j_rot_lam * charbonnier_norm(alpha, eps=0.015 * s_fps2)).mean()
@@ -1301,6 +1341,16 @@ def main() -> None:
         loss_ang_limit = (F.relu(-0.55 - 0.5 * (Rb_trace - 1.0)) ** 2).mean()
         Rb_k = Rb_21[:, [3, 4]]
         loss_knee_anat = (F.relu(-0.04 - Rb_k[:, :, 2, 1]) ** 2).mean() + (F.relu(0.94 - Rb_k[:, :, 0, 0]) ** 2).mean()
+        # Cervical spine (neck j=12 -> idx 11, head j=15 -> idx 14) anatomical ROM barrier + chin-above-chest clearance
+        loss_neck_anat = cervical_anatomy_barrier_loss(Rb_21[:, 11], Rb_21[:, 14])
+        # Direct 3D head-to-shoulder clearance: head joint (J55[:,15]) must stay >= 11.5cm above shoulder midpoint along torso up
+        sh_mid_s2 = 0.5 * (J55[:, 16] + J55[:, 17])
+        head_up_s2 = ((J55[:, 15] - sh_mid_s2) * t_up).sum(dim=-1)
+        head_ant_s2 = ((J55[:, 15] - sh_mid_s2) * t_ant).sum(dim=-1)
+        loss_chin_clear = (F.relu(0.115 - head_up_s2) ** 2).mean() + (F.relu(head_ant_s2 - 0.085) ** 2).mean()
+        # Mild upright regularizer on neck & head so missing/occluded face cues settle near natural posture
+        eye_nh = torch.eye(3, device=device, dtype=dtype).view(1, 3, 3)
+        loss_neck_neutral = ((Rb_21[:, 11] - eye_nh) ** 2).mean() + ((Rb_21[:, 14] - eye_nh) ** 2).mean()
 
         loss = (
             12.0 * (loss_2d_body + 0.5 * loss_2d_head)
@@ -1323,6 +1373,9 @@ def main() -> None:
             + 0.06 * loss_hand_pca_sm
             + 2.0 * loss_ang_limit
             + 35.0 * loss_knee_anat
+            + 45.0 * loss_neck_anat
+            + 120.0 * loss_chin_clear
+            + 0.04 * loss_neck_neutral
         )
         loss.backward()
         optimizer.step()
@@ -1592,6 +1645,11 @@ def main() -> None:
     s4_b_kn_r = _find_bone("lowerleg01.R", "upperleg02.R")
     s4_b_l_mid = _find_bone("finger3-1.L", "finger2-1.L")
     s4_b_r_mid = _find_bone("finger3-1.R", "finger2-1.R")
+    s4_b_head = _find_bone("head")
+    s4_neck_est_indices = [
+        i for i, jid in enumerate(estimated_joint_ids) if any(tok in bone_labels[jid].lower() for tok in ("neck", "head"))
+    ]
+    s4_neck_est_t = torch.tensor(s4_neck_est_indices, dtype=torch.long, device=device) if s4_neck_est_indices else None
 
     use_s4_sdf = all(
         b is not None
@@ -1736,8 +1794,31 @@ def main() -> None:
 
             # Pure quadratic (C1-smooth, zero linear distortion at boundary) scaled to match loss_v (~1e-3)
             loss_a_sdf = (dpen4_t**2).sum(dim=(1, 2)).mean() + (dpen4_l**2).sum(dim=(1, 2)).mean()
+            # Stage 4 chin/head clearance guard in ANNY world frame (head bone sits ~16cm above shoulder_mid in neutral)
+            if s4_b_head is not None:
+                p_head_s4 = bp_w[:, s4_b_head]
+                sh_mid_s4 = (0.5 * (bp_w[:, s4_b_l_sh] + bp_w[:, s4_b_r_sh])).detach()
+                h_up_s4 = ((p_head_s4 - sh_mid_s4) * s4_up).sum(dim=-1)
+                h_ant_s4 = ((p_head_s4 - sh_mid_s4) * s4_ant).sum(dim=-1)
+                loss_a_head_clear = (
+                    (F.relu(0.115 * float(np.clip(s_h, 0.88, 1.12)) - h_up_s4) ** 2).mean()
+                    + (F.relu(h_ant_s4 - 0.085 * float(np.clip(s_h, 0.88, 1.12))) ** 2).mean()
+                )
+            else:
+                loss_a_head_clear = torch.zeros((), device=device, dtype=dtype)
         else:
             loss_a_sdf = torch.zeros((), device=device, dtype=dtype)
+            loss_a_head_clear = torch.zeros((), device=device, dtype=dtype)
+
+        if s4_neck_est_t is not None and s4_neck_est_t.numel() > 0:
+            R_nh_s4 = R_est[:, s4_neck_est_t]
+            tr_nh_s4 = 0.5 * (R_nh_s4[..., 0, 0] + R_nh_s4[..., 1, 1] + R_nh_s4[..., 2, 2] - 1.0)
+            # Keep each ANNY neck/head segment within <= ~38 deg local bend + smooth angular velocity
+            loss_a_neck_rom = (F.relu(0.79 - tr_nh_s4) ** 2).mean()
+            loss_a_neck_sm = (F.relu(torch.linalg.norm(om_a[:, s4_neck_est_t], dim=-1) - 0.14 * s_fps) ** 2).mean()
+        else:
+            loss_a_neck_rom = torch.zeros((), device=device, dtype=dtype)
+            loss_a_neck_sm = torch.zeros((), device=device, dtype=dtype)
 
         loss = (
             1.0 * loss_v
@@ -1745,7 +1826,10 @@ def main() -> None:
             + 80.0 * loss_a_contact
             + 100.0 * loss_a_stance
             + 90.0 * loss_a_skate
-            + 0.35 * loss_a_sdf
+            + 1.6 * loss_a_sdf
+            + 4.0 * loss_a_head_clear
+            + 0.08 * loss_a_neck_rom
+            + 0.6 * loss_a_neck_sm
             + 0.012 * loss_a_rot
             + 0.8 * loss_a_rot_hinge
             + 0.30 * loss_a_surf
