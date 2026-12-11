@@ -1632,6 +1632,26 @@ def main() -> None:
         "src_h": H_vid,
         "qa": qa_summary,
     }
+    head_vertices_np = None
+    try:
+        from anny.face_segmentation import get_face_segmentation_mask
+
+        _head_labels = [
+            "head",
+            "eye_cavity.R",
+            "eye_cavity.L",
+            "mouth_cavity",
+            "eye_front.L",
+            "eye_back.L",
+            "eye_front.R",
+            "eye_back.R",
+            "tongue",
+        ]
+        _head_fmask = get_face_segmentation_mask(anny_native, _head_labels).cpu().numpy()
+        head_vertices_np = np.unique(tri_faces[_head_fmask]).astype(np.int32)
+    except Exception as _e:
+        print(f"[ANNY] Optional head_vertices segmentation export skipped: {_e}", flush=True)
+
     export_payload = {
         "verts": anny_verts,
         "faces": tri_faces,
@@ -1642,6 +1662,8 @@ def main() -> None:
         "cam_intrinsics": np.array([fx_med, fy_med, W_vid, H_vid], dtype=np.float32),
         "meta_json": np.array([json.dumps(meta)]),
     }
+    if head_vertices_np is not None and head_vertices_np.size >= 24:
+        export_payload["head_vertices"] = head_vertices_np
     validate_apache2_anny_export_payload(export_payload)
     os.makedirs(os.path.dirname(os.path.abspath(args.output_npz)), exist_ok=True)
     np.savez_compressed(args.output_npz, **export_payload)

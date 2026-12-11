@@ -93,6 +93,48 @@ def test_smooth_head_to_faceless_egg_flattens_nose_and_preserves_body():
     assert span_after / span_before > 0.92, f"Head shrank excessively: {span_after}/{span_before}"
 
 
+def test_smooth_head_ignores_hands_behind_head_with_explicit_mask_and_fallback():
+    """Regression: hands placed behind/above the head on frame 0 must NEVER be pulled into the egg."""
+    head_v, head_f = _make_uv_sphere(cz=1.65, r=0.11, nose_bump=0.03)
+    # Create a smaller raised-hand sphere RIGHT behind the head (+Y = +0.13m, same Z height, r_xy < 0.22m!)
+    hand_v, hand_f = _make_uv_sphere(cx=0.05, cy=0.13, cz=1.68, r=0.05, n_lat=8, n_lon=10, nose_bump=0.0)
+    # Add ground-level feet vertices so body height spans [0.0, 1.76]
+    feet_v = np.array(
+        [[-0.15, -0.05, 0.0], [0.15, -0.05, 0.0], [0.15, 0.05, 0.0], [-0.15, 0.05, 0.0]],
+        dtype=np.float32,
+    )
+    n_head = len(head_v)
+    n_hand = len(hand_v)
+    feet_f = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32) + (n_head + n_hand)
+    faces = np.vstack([head_f, hand_f + n_head, feet_f])
+
+    # Frame 0..2: hand is right behind/above head; Frame 3..5: hand drops to waist (z - 0.55m)
+    frames = []
+    for t in range(6):
+        hv_t = hand_v.copy()
+        if t >= 3:
+            hv_t[:, 2] -= 0.55
+        frames.append(np.vstack([head_v, hv_t, feet_v]))
+    verts_seq = np.stack(frames, axis=0)
+
+    # 1) Explicit topology-locked head_vertices mask: hand MUST stay 100% untouched even if never lowered
+    always_up = np.repeat(verts_seq[:1], 4, axis=0)
+    out_explicit = smooth_head_to_faceless_egg(
+        always_up, faces, head_vertices=np.arange(n_head, dtype=np.int32)
+    )
+    np.testing.assert_allclose(
+        out_explicit[:, n_head:, :], always_up[:, n_head:, :], atol=0.0
+    )
+    assert float(out_explicit[0, :n_head, 1].min()) > float(always_up[0, :n_head, 1].min()) + 0.01
+
+    # 2) Generic fallback (no head_vertices): temporal + largest-component filter also spares the hand
+    out_fallback = smooth_head_to_faceless_egg(verts_seq, faces)
+    np.testing.assert_allclose(
+        out_fallback[:, n_head:, :], verts_seq[:, n_head:, :], atol=0.0
+    )
+    assert float(out_fallback[0, :n_head, 1].min()) > float(verts_seq[0, :n_head, 1].min()) + 0.01
+
+
 def test_normalize_follow_mode():
     assert normalize_follow_mode("smooth") == "smooth"
     assert normalize_follow_mode("1") == "smooth"

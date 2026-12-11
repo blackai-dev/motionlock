@@ -23,6 +23,7 @@ Camera Modes (`CAM_MODE`):
 import math
 import os
 import time
+from collections import deque
 import numpy as np
 
 try:
@@ -214,6 +215,27 @@ def compute_studio_cam_trajectory(
     return cam_locs, cam_targets, lens_mm, info
 
 
+# Exact NAVER ANNY v0.6+ native topology (13,718 verts, 27,420 tris) head vertex index ranges
+# derived from Apache-2.0 `anny.face_segmentation.get_face_segmentation_mask`
+# (head + eye/mouth cavities + eyes + tongue). Zero spatial height guessing -> raised hands,
+# hands behind the head, or crouching poses can NEVER contaminate the egg-head mask.
+ANNY_NATIVE_VERT_COUNT = 13718
+ANNY_NATIVE_FACE_COUNT = 27420
+ANNY_NATIVE_HEAD_RANGES = (
+    (0, 754), (761, 768), (775, 776), (780, 795), (797, 798), (814, 814), (817, 819), (823, 825),
+    (829, 831), (835, 837), (841, 843), (847, 849), (853, 855), (859, 928), (932, 1016), (1018, 1029),
+    (1031, 1031), (1033, 1039), (1041, 1044), (1046, 1050), (1052, 1354), (3675, 3734), (4831, 4882),
+    (5033, 5754), (6740, 7457), (7464, 7471), (7478, 7479), (7483, 7494), (7496, 7496), (7510, 7510),
+    (7512, 7514), (7518, 7520), (7524, 7526), (7530, 7532), (7536, 7538), (7542, 7544), (7548, 7614),
+    (7618, 7692), (7694, 7705), (7707, 7707), (7709, 7715), (7717, 7720), (7722, 7726), (7728, 8030),
+    (10327, 10385), (11433, 11484), (11635, 12335), (13320, 13717),
+)
+
+
+def _expand_index_ranges(ranges) -> np.ndarray:
+    return np.concatenate([np.arange(a, b + 1, dtype=np.int64) for a, b in ranges])
+
+
 def smooth_head_to_faceless_egg(
     verts: np.ndarray,
     faces: np.ndarray,
@@ -222,60 +244,151 @@ def smooth_head_to_faceless_egg(
     iters: int = 4,
     lam: float = 0.45,
     mu: float = -0.46,
+    head_vertices: np.ndarray = None,
 ) -> np.ndarray:
     """
     Transform sculpted facial anatomy (eyes, nose, lips, ears) into a glass-smooth,
     faceless artist-mannequin egg head while preserving exact cranium proportions,
     neck continuity, and temporal smoothness across all T frames.
 
-    Algorithm (pure NumPy, ~0.15s for 465 frames):
-      1. Isolate true head vertices using torso-centerline proximity (`r_xy < 0.22m`) so
-         raised hands/arms are never mistaken for the head.
+    Algorithm (pure NumPy, ~0.2s for 300–465 frames):
+      1. Isolate true head vertices using topology-locked masks:
+         - Priority A: explicit `head_vertices` array (e.g., exported from ANNY face segmentation).
+         - Priority B: exact ANNY v0.6+ native topology head vertex ranges (13,718 verts / 27,420 tris),
+           with graph-geodesic hop feathering at the neck seam and detached interior cavity tagging
+           (eyes/mouth/tongue) — 100% immune to raised hands or hands behind the head on ANY frame.
+         - Priority C (generic/non-ANNY fallback): temporal 10th-percentile height mask + largest
+           connected mesh component so transient raised hands are never merged into the head.
       2. Fit a closed-form 10-parameter degree-2 spherical surface `r(dir)` via least squares
          to the outer head shell on the reference frame -> preserves exact human cranium/jaw
          silhouette while erasing all high-frequency facial cavities/protrusions (eyes, nose, lips, ears).
-      3. Transfer the canonical displacement field `delta_ref` to every frame `t` using exact
-         Kabsch rigid rotation `R_t` solved on the rigid upper cranium (zero temporal jitter).
+      3. Project the connected outer head shell continuously onto `r(dir)` (avoiding discontinuous
+         edge spikes around eyelids/lips), tuck detached interior eyeballs/tongue inside (`0.72 * r_egg`),
+         and transfer `delta_ref` to every frame `t` via exact upper-cranium Kabsch rigid rotation `R_t`.
     """
     out = np.asarray(verts, dtype=np.float32).copy()
     if out.ndim != 3 or out.shape[0] == 0 or len(faces) == 0:
         return out
 
     T_len, V_cnt, _ = out.shape
-    # Pick a calm upright reference frame where vertices near torso centerline reach clean head height
-    # (median frame height of central vertices avoids raised-hand outliers)
-    t_ref = 0
-    best_score = 1e18
-    for t in range(0, T_len, max(1, T_len // 20)):
-        vt = out[t]
-        med_xy = np.median(vt[:, :2], axis=0)
-        central = np.linalg.norm(vt[:, :2] - med_xy[None, :], axis=1) < 0.22
-        if central.sum() < 100:
-            continue
-        z_c = vt[central, 2]
-        # Prefer frames where global max Z equals central max Z (hands are NOT raised above head!)
-        hand_excess = float(vt[:, 2].max() - z_c.max())
-        if hand_excess < best_score:
-            best_score = hand_excess
-            t_ref = t
+    f_arr = np.asarray(faces, dtype=np.int64)
 
-    V_ref = out[t_ref].astype(np.float64)
-    med_xy = np.median(V_ref[:, :2], axis=0)
-    central_mask = np.linalg.norm(V_ref[:, :2] - med_xy[None, :], axis=1) < 0.22
-    if central_mask.sum() < 50:
-        central_mask = np.ones(V_cnt, dtype=bool)
+    explicit_ids = None
+    if head_vertices is not None:
+        hv = np.unique(np.asarray(head_vertices, dtype=np.int64))
+        hv = hv[(hv >= 0) & (hv < V_cnt)]
+        if hv.size >= 24:
+            explicit_ids = hv
+    elif V_cnt == ANNY_NATIVE_VERT_COUNT and f_arr.shape[0] == ANNY_NATIVE_FACE_COUNT:
+        explicit_ids = _expand_index_ranges(ANNY_NATIVE_HEAD_RANGES)
 
-    z_min = float(V_ref[:, 2].min())
-    z_max = float(V_ref[central_mask, 2].max())
-    h_span = max(1e-5, z_max - z_min)
-    h_norm = (V_ref[:, 2] - z_min) / h_span
+    detached_mask_global = np.zeros(V_cnt, dtype=bool)
+    if explicit_ids is not None:
+        # Graph-geodesic hop distance from the neck seam (vertices in explicit_ids bordering non-head)
+        in_h = np.zeros(V_cnt, dtype=bool)
+        in_h[explicit_ids] = True
+        adj = [[] for _ in range(V_cnt)]
+        boundary = set()
+        for a, b, c in f_arr:
+            for u, v in ((a, b), (b, c), (c, a)):
+                hu, hv_b = in_h[u], in_h[v]
+                if hu and hv_b:
+                    adj[u].append(v)
+                    adj[v].append(u)
+                elif hu and not hv_b:
+                    boundary.add(u)
+                elif hv_b and not hu:
+                    boundary.add(v)
 
-    # Keep only central head/neck vertices (strictly excludes hands even if raised near head)
-    z_start = head_z_frac - blend_frac
-    w_raw = np.clip((h_norm - z_start) / max(1e-5, blend_frac), 0.0, 1.0)
-    w_head = (w_raw * w_raw * (3.0 - 2.0 * w_raw)) * central_mask.astype(np.float64)
+        hop = np.full(V_cnt, -1, dtype=np.int32)
+        q = deque()
+        for b in boundary:
+            hop[b] = 0
+            q.append(b)
+        while q:
+            u = q.popleft()
+            next_h = hop[u] + 1
+            for nb in adj[u]:
+                if hop[nb] == -1:
+                    hop[nb] = next_h
+                    q.append(nb)
+
+        w_head = np.zeros(V_cnt, dtype=np.float64)
+        feather_hops = 4.0
+        if len(boundary) == 0:
+            # Closed standalone head mesh (e.g., isolated sphere test)
+            w_head[explicit_ids] = 1.0
+            core_ids = explicit_ids
+        else:
+            for vid in explicit_ids:
+                h = hop[vid]
+                if h < 0:
+                    # Detached interior components (eyeballs / teeth / tongue) -> tuck inside egg
+                    w_head[vid] = 1.0
+                    detached_mask_global[vid] = True
+                else:
+                    t_f = np.clip(h / feather_hops, 0.0, 1.0)
+                    w_head[vid] = t_f * t_f * (3.0 - 2.0 * t_f)
+            core_ids = explicit_ids[hop[explicit_ids] >= 4]
+            if core_ids.size < 16:
+                core_ids = explicit_ids[hop[explicit_ids] >= 0]
+        V_ref = out[0].astype(np.float64)
+    else:
+        # Generic fallback (non-ANNY meshes): temporal height consistency + largest connected component
+        z_min_t = out[:, :, 2].min(axis=1, keepdims=True)
+        z_max_t = out[:, :, 2].max(axis=1, keepdims=True)
+        # Prefer p98 when mesh has enough vertices so raised hands don't distort body height
+        z_top_t = (
+            np.percentile(out[:, :, 2], 98.0, axis=1, keepdims=True)
+            if V_cnt >= 1000
+            else z_max_t
+        )
+        h_norm_all = (out[:, :, 2] - z_min_t) / np.maximum(z_top_t - z_min_t, 1e-5)
+        h_temp = np.percentile(h_norm_all, 10.0, axis=0) if T_len >= 5 else h_norm_all.min(axis=0)
+
+        V_ref = out[0].astype(np.float64)
+        z_start = head_z_frac - blend_frac
+        cand_mask = h_temp > z_start
+        cand_ids = np.where(cand_mask)[0]
+        if cand_ids.size >= 24:
+            adj = [[] for _ in range(V_cnt)]
+            for a, b, c in f_arr:
+                if cand_mask[a] and cand_mask[b]:
+                    adj[a].append(b)
+                    adj[b].append(a)
+                if cand_mask[b] and cand_mask[c]:
+                    adj[b].append(c)
+                    adj[c].append(b)
+                if cand_mask[c] and cand_mask[a]:
+                    adj[c].append(a)
+                    adj[a].append(c)
+            visited = set()
+            best_comp = np.array([], dtype=np.int64)
+            for v in cand_ids:
+                if v in visited:
+                    continue
+                stack = [v]
+                visited.add(v)
+                comp = []
+                while stack:
+                    u = stack.pop()
+                    comp.append(u)
+                    for nb in adj[u]:
+                        if nb not in visited:
+                            visited.add(nb)
+                            stack.append(nb)
+                if len(comp) > len(best_comp):
+                    best_comp = np.asarray(comp, dtype=np.int64)
+            keep_mask = np.zeros(V_cnt, dtype=bool)
+            keep_mask[best_comp] = True
+        else:
+            keep_mask = cand_mask
+
+        w_raw = np.clip((h_temp - z_start) / max(1e-5, blend_frac), 0.0, 1.0)
+        w_head = (w_raw * w_raw * (3.0 - 2.0 * w_raw)) * keep_mask.astype(np.float64)
+        core_ids = np.where(w_head >= 0.85)[0]
+
     head_ids = np.where(w_head > 0.0)[0]
-    core_ids = np.where(w_head >= 0.85)[0]
     if head_ids.size < 24 or core_ids.size < 16:
         return out
 
@@ -306,8 +419,6 @@ def smooth_head_to_faceless_egg(
     coef = np.linalg.solve(A_fit.T @ A_fit + reg, A_fit.T @ r_fit)
 
     # Compute per-vertex normals on reference frame to identify inward-facing interior cavities
-    # (eyeball backs, inner mouth/throat sac) so they tuck safely INSIDE the egg shell (zero Z-fighting!).
-    f_arr = np.asarray(faces, dtype=np.int64)
     fv0, fv1, fv2 = V_ref[f_arr[:, 0]], V_ref[f_arr[:, 1]], V_ref[f_arr[:, 2]]
     fnrm = np.cross(fv1 - fv0, fv2 - fv0)
     vnrm = np.zeros_like(V_ref)
@@ -315,19 +426,19 @@ def smooth_head_to_faceless_egg(
         np.add.at(vnrm, f_arr[:, col], fnrm)
     vnrm /= np.maximum(np.linalg.norm(vnrm, axis=1, keepdims=True), 1e-8)
 
-    # Project outward-facing outer skin onto smooth degree-2 egg shell; tuck interior cavities inside (0.76 * r_egg)
+    # Project connected outer head shell continuously onto smooth degree-2 egg shell
+    # (continuous inward ramp avoids discontinuous 60x edge spikes at eyelid/lip borders),
+    # while tucking detached interior eyeballs/tongue cleanly inside at 0.72 * r_egg.
     P_head_ref = V_ref[head_ids]
     rel_h = P_head_ref - c_ref
     r_h = np.linalg.norm(rel_h, axis=1)
     u_h = rel_h / np.maximum(r_h[:, None], 1e-6)
     r_egg = np.clip(_basis_deg2(u_h) @ coef, 0.04, 0.28)
     n_dot_u = np.sum(vnrm[head_ids] * u_h, axis=1)
-    # Tuck inward-facing inner cavity vertices (mouth sac / inner eyelid fold) slightly behind shell
-    # while keeping front eyeball cap just under the shell (0.975*r_egg) so open eyelid slits seal cleanly!
-    is_deep_inward = n_dot_u < -0.15
-    is_recessed = (~is_deep_inward) & ((n_dot_u < 0.05) | (r_h < 0.86 * r_egg))
-    r_target = np.where(is_deep_inward, 0.82 * r_egg, np.where(is_recessed, 0.985 * r_egg, r_egg))
-    is_interior = is_deep_inward | is_recessed
+    is_detached = detached_mask_global[head_ids]
+    t_inward = np.clip((-0.15 - n_dot_u) / 0.35, 0.0, 1.0)
+    r_target = np.where(is_detached, 0.72 * r_egg, r_egg * (1.0 - 0.03 * t_inward))
+    is_interior = is_detached | (n_dot_u < -0.15)
     P_egg_ref = c_ref + u_h * r_target[:, None]
 
     w_h = w_head[head_ids][:, None]
@@ -620,11 +731,12 @@ def main():
     cam_loc_anim = data["cam_loc_anim"].astype(np.float32) if "cam_loc_anim" in data else None
     cam_rot_anim = data["cam_rot_anim"].astype(np.float32) if "cam_rot_anim" in data else None
     cam_intr = data["cam_intrinsics"].astype(np.float32) if "cam_intrinsics" in data else None
+    head_vertices = data["head_vertices"].astype(np.int32) if "head_vertices" in data else None
     T, V, _ = verts.shape
     if FACELESS_EGG_HEAD:
         t_egg = time.time()
-        verts = smooth_head_to_faceless_egg(verts, faces)
-        print(f"[BlenderV4] Applied FACELESS_EGG_HEAD Taubin smoothing in {time.time() - t_egg:.2f}s", flush=True)
+        verts = smooth_head_to_faceless_egg(verts, faces, head_vertices=head_vertices)
+        print(f"[BlenderV4] Applied FACELESS_EGG_HEAD topology-locked smoothing in {time.time() - t_egg:.2f}s", flush=True)
     print(
         f"[BlenderV4] Loaded {SMPL_NPZ}: T={T} verts={V} faces={len(faces)} {RES_W}x{RES_H}@{FPS}fps "
         f"mode={CAM_MODE} color={MANNEQUIN_COLOR} floor={FLOOR_MODE} egg_head={int(FACELESS_EGG_HEAD)}",
