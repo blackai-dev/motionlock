@@ -10,8 +10,9 @@
 
 [English](README.md) · [**▶ 開啟 3 步傻瓜 Colab 白模工坊**](https://colab.research.google.com/github/blackai-dev/motionlock/blob/main/colab/MotionLock_Whitebox_Agy.ipynb) · [**🎬 看 X 實測成片對比（Flow vs. HappyWan）**](https://x.com/vincentjuan0507/status/2131199792034332893)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-16a34a?style=flat-square)](LICENSE)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/blackai-dev/motionlock/blob/main/colab/MotionLock_Whitebox_Agy.ipynb)
+[![X 實測對比](https://img.shields.io/badge/Watch%20Demo%20on%20X-Flow%20vs%20HappyWan-000000?style=flat-square&logo=x)](https://x.com/vincentjuan0507/status/2131199792034332893)
+[![License: MIT](https://img.shields.io/badge/License-MIT-16a34a?style=flat-square)](LICENSE)
 [![Tests](https://github.com/blackai-dev/motionlock/actions/workflows/tests.yml/badge.svg)](https://github.com/blackai-dev/motionlock/actions/workflows/tests.yml)
 
 <br>
