@@ -213,15 +213,16 @@ def test_cervical_anatomy_barrier_allows_natural_pose_and_blocks_chin_burial_or_
         return torch.from_numpy(v4.rotvec_to_rotmat_np(rv).astype(np.float32))
 
     eye = _rot(0, 0.0)
-    # 1. Neutral and natural dance poses (25 deg chin-down, 45 deg yaw, 20 deg roll) -> zero penalty
+    # 1. Neutral and natural dance poses (18 deg chin-down, 45 deg yaw, 20 deg roll) -> zero penalty
     assert float(v4.cervical_anatomy_barrier_loss(eye, eye)) == pytest.approx(0.0, abs=1e-7)
-    assert float(v4.cervical_anatomy_barrier_loss(_rot(0, 15.0), _rot(0, 12.0))) == pytest.approx(0.0, abs=1e-6)
-    assert float(v4.cervical_anatomy_barrier_loss(_rot(1, 25.0), _rot(1, 25.0))) == pytest.approx(0.0, abs=1e-6)
-    assert float(v4.cervical_anatomy_barrier_loss(_rot(2, 12.0), _rot(2, 10.0))) == pytest.approx(0.0, abs=1e-6)
+    assert float(v4.cervical_anatomy_barrier_loss(_rot(0, 10.0), _rot(0, 8.0))) == pytest.approx(0.0, abs=1e-6)
+    assert float(v4.cervical_anatomy_barrier_loss(_rot(1, 22.0), _rot(1, 23.0))) == pytest.approx(0.0, abs=1e-6)
+    assert float(v4.cervical_anatomy_barrier_loss(_rot(2, 10.0), _rot(2, 10.0))) == pytest.approx(0.0, abs=1e-6)
 
-    # 2. Chin buried into chest (+75 deg combined forward pitch) -> strong penalty
+    # 2. Chin buried into chest (+45 deg and +75 deg combined forward pitch) -> strong penalty
+    assert float(v4.cervical_anatomy_barrier_loss(_rot(0, 25.0), _rot(0, 20.0))) > 0.2
     loss_chin = float(v4.cervical_anatomy_barrier_loss(_rot(0, 40.0), _rot(0, 35.0)))
-    assert loss_chin > 0.4
+    assert loss_chin > 0.8
 
     # 3. Head flung backward (-75 deg combined extension) -> strong penalty
     loss_back = float(v4.cervical_anatomy_barrier_loss(_rot(0, -40.0), _rot(0, -35.0)))

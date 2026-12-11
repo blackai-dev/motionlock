@@ -244,30 +244,30 @@ def cervical_anatomy_barrier_loss(R_neck, R_head):
     (+X = left, +Y = up, +Z = forward). Works on PyTorch tensors of shape (..., 3, 3).
 
     Prevents:
-      - Chin buried into chest (excessive forward pitch > ~38 deg)
-      - Head flung backward past physiological extension (> ~38 deg)
-      - Exorcist axial yaw (> ~65 deg total relative to upper chest)
-      - Extreme lateral roll (> ~32 deg) or split-joint twisting where neck and head
+      - Chin buried into chest (excessive forward pitch > ~22 deg relative to upper chest)
+      - Head flung backward past physiological extension (> ~32 deg)
+      - Exorcist axial yaw (> ~58 deg total relative to upper chest)
+      - Extreme lateral roll (> ~27 deg) or split-joint twisting where neck and head
         oppose or stack past human limits.
     """
     import torch
     import torch.nn.functional as F
 
     R_nh = torch.matmul(R_neck, R_head)
-    # 1. Total neck+head forward pitch (chin down: R_nh[..., 2, 1] > +sin(38°)=0.616, R_nh[..., 1, 2] < -0.616)
-    #    and backward extension (look up: R_nh[..., 2, 1] < -sin(38°)=-0.616, R_nh[..., 1, 2] > +0.616)
-    p_fwd = F.relu(R_nh[..., 2, 1] - 0.60) ** 2 + F.relu(-0.60 - R_nh[..., 1, 2]) ** 2
-    p_bwd = F.relu(-0.60 - R_nh[..., 2, 1]) ** 2 + F.relu(R_nh[..., 1, 2] - 0.60) ** 2
-    # 2. Lateral roll (ear-to-shoulder: |R_nh[..., 0, 1]| <= sin(32°)=0.53)
-    p_roll = F.relu(torch.abs(R_nh[..., 0, 1]) - 0.53) ** 2
-    # 3. Head uprightness (prevents combined pitch+roll folding head into torso: R_nh[..., 1, 1] >= cos(42°)=0.74)
-    p_up = F.relu(0.74 - R_nh[..., 1, 1]) ** 2
-    # 4. Axial yaw bound (total face-forward component R_nh[..., 2, 2] >= cos(68°)=0.37; blocks >68° exorcist turns)
-    p_yaw = F.relu(0.37 - R_nh[..., 2, 2]) ** 2
-    # 5. Per-joint neck & head individual cone limits (each joint <= ~45° total angle => cos(theta) >= 0.707)
+    # 1. Total neck+head forward pitch (chin down: R_nh[..., 2, 1] > +sin(22°)=0.375, R_nh[..., 1, 2] < -0.375)
+    #    and backward extension (look up: R_nh[..., 2, 1] < -sin(32°)=-0.530, R_nh[..., 1, 2] > +0.530)
+    p_fwd = F.relu(R_nh[..., 2, 1] - 0.37) ** 2 + F.relu(-0.37 - R_nh[..., 1, 2]) ** 2
+    p_bwd = F.relu(-0.53 - R_nh[..., 2, 1]) ** 2 + F.relu(R_nh[..., 1, 2] - 0.53) ** 2
+    # 2. Lateral roll (ear-to-shoulder: |R_nh[..., 0, 1]| <= sin(27°)=0.454)
+    p_roll = F.relu(torch.abs(R_nh[..., 0, 1]) - 0.45) ** 2
+    # 3. Head uprightness (prevents combined pitch+roll folding head into torso: R_nh[..., 1, 1] >= cos(34°)=0.83)
+    p_up = F.relu(0.83 - R_nh[..., 1, 1]) ** 2
+    # 4. Axial yaw bound (total face-forward component R_nh[..., 2, 2] >= cos(58°)=0.53; blocks >58° unnatural turns)
+    p_yaw = F.relu(0.52 - R_nh[..., 2, 2]) ** 2
+    # 5. Per-joint neck & head individual cone limits (each joint <= ~32° total angle => cos(theta) >= 0.85)
     tr_n = 0.5 * (R_neck[..., 0, 0] + R_neck[..., 1, 1] + R_neck[..., 2, 2] - 1.0)
     tr_h = 0.5 * (R_head[..., 0, 0] + R_head[..., 1, 1] + R_head[..., 2, 2] - 1.0)
-    p_each = F.relu(0.72 - tr_n) ** 2 + F.relu(0.72 - tr_h) ** 2
+    p_each = F.relu(0.85 - tr_n) ** 2 + F.relu(0.85 - tr_h) ** 2
     return (p_fwd + p_bwd + p_roll + p_up + p_yaw + p_each).mean()
 
 
@@ -883,6 +883,18 @@ def main() -> None:
 
     sole_offsets = torch.stack([v_shaped_opt[vid] - J_rest_opt[jp] for vid, jp in zip(SOLE_VERTS, SOLE_PARENTS)], dim=0)
     tip_offsets = torch.stack([v_shaped_opt[vid] - J_rest_opt[jp] for vid, jp in zip(TIP_VERTS, TIP_DIPS)], dim=0)
+    # 5-point SMPL-X face landmarks in J15 (head) local frame matching COCO indices [0:nose, 1:L_eye, 2:R_eye, 3:L_ear, 4:R_ear]
+    # (SMPL-X neutral template: v9008=nose tip, J23=L_eye, J24=R_eye, v243=L_ear, v989=R_ear)
+    face_offsets_5 = torch.stack(
+        [
+            v_shaped_opt[9008] - J_rest_opt[15],
+            J_rest_opt[23] - J_rest_opt[15],
+            J_rest_opt[24] - J_rest_opt[15],
+            v_shaped_opt[243] - J_rest_opt[15],
+            v_shaped_opt[989] - J_rest_opt[15],
+        ],
+        dim=0,
+    )  # (5, 3)
 
     def fk_world_55(Rg_w, Rb_21, z_L, z_R, tr_w):
         hand_l_rv = (0.22 * hands_meanl[None, :] + z_L @ hands_compl_10).reshape(T, 15, 3)
@@ -917,7 +929,8 @@ def main() -> None:
             [G_pos[jp] + (G_rot[jp] @ tip_offsets[i].view(1, 3, 1)).squeeze(-1) + tr_w for i, jp in enumerate(TIP_DIPS)],
             dim=1,
         )
-        return J55, sole_6, tips_10, R_hl, R_hr
+        face_5 = J55[:, 15:16, :] + torch.einsum("tab,kb->tka", G_rot[15], face_offsets_5)
+        return J55, sole_6, tips_10, face_5, R_hl, R_hr
 
     go_gl_rv = globp["global_orient"][:T].float()
     go_in_rv = incam["global_orient"][:T].float()
@@ -935,7 +948,7 @@ def main() -> None:
     R_bp_0_t = roma.rotvec_to_rotmat(bp_gl_rv.to(device=device, dtype=dtype))
     z_zero = torch.zeros((T, 10), device=device, dtype=dtype)
     with torch.no_grad():
-        J55_0, sole_0, _, _, _ = fk_world_55(
+        J55_0, sole_0, _, _, _, _ = fk_world_55(
             torch.from_numpy(R_go_W_raw.astype(np.float32)).to(device),
             R_bp_0_t,
             z_zero,
@@ -1032,9 +1045,10 @@ def main() -> None:
         prior_w_bp[:, leg_j] = leg_prior_t
     for arm_j in [15, 16, 17, 18, 19, 20]:
         prior_w_bp[:, arm_j] = 0.004 * (1.0 - arm_bad)
-    # Keep cervical joints (SMPL-X j=12 neck -> bp idx 11, j=15 head -> bp idx 14) loosely coupled to
-    # noisy GVHMR priors so the anatomical cervical barrier can cleanly override chin-in-chest / >90° yaw hallucinations.
-    prior_w_bp[:, [11, 14]] = 0.008
+    # Keep cervical (neck j=12 -> idx 11, head j=15 -> idx 14) and collar (j=13,14 -> idx 12,13)
+    # anchored to GVHMR's stable upper-body prior so 2D noise never shrugs shoulders into the jaw or folds the neck.
+    prior_w_bp[:, [11, 14]] = 0.045
+    prior_w_bp[:, [12, 13]] = 0.055
 
     cam_d2_gate = torch.ones((T - 2, 1), device=device, dtype=dtype)
     for ca, cb in cut_windows:
@@ -1046,11 +1060,11 @@ def main() -> None:
     ANK_COCO = [15, 16]
     ANK_SMPL = [7, 8]
 
-    head_w_raw = kpts_w_t[:, [0, 3, 4]]
-    head_xy_obs = (kpts_2d_t[:, [0, 3, 4], :] * head_w_raw[:, :, None]).sum(dim=1) / head_w_raw.sum(
-        dim=1, keepdim=True
-    ).clamp_min(1e-4)
-    head_w_obs = (head_w_raw.sum(dim=1) > 0.6).float() * 0.8
+    FACE_5_W = torch.tensor([1.0, 1.0, 1.0, 0.8, 0.8], device=device, dtype=dtype)
+    obs_face5_xy = kpts_2d_t[:, :5, :]
+    obs_face5_w = kpts_w_t[:, :5] * FACE_5_W[None, :]
+    # Relative 5-point face supervision activates only when >= 3 facial landmarks are confidently visible
+    face5_rel_gate = ((kpts_w_t[:, :5] > 0.35).sum(dim=1) >= 3).float()
 
     obs_body_xy = kpts_2d_t[:, BODY_COCO, :]
     obs_body_w = kpts_w_t[:, BODY_COCO] * BODY_J_W[None, :]
@@ -1172,13 +1186,24 @@ def main() -> None:
         Rb_21 = roma.special_gramschmidt(bp_6d.reshape(T, 21, 3, 2))
         t_cw_cur = t_cw_base_t + cam_t_delta
 
-        J55, sole_6, tips_10, _, _ = fk_world_55(Rg_w, Rb_21, z_L_var, z_R_var, tr_w_var)
+        J55, sole_6, tips_10, face_5, _, _ = fk_world_55(Rg_w, Rb_21, z_L_var, z_R_var, tr_w_var)
 
         uv_body, _ = project_world(J55[:, BODY_SMPL, :], t_cw_cur)
         loss_2d_body = (gm_loss((uv_body - obs_body_xy) / img_scale, 0.022) * obs_body_w).mean()
 
-        uv_head, _ = project_world(J55[:, 15:16, :], t_cw_cur)
-        loss_2d_head = (gm_loss((uv_head[:, 0] - head_xy_obs) / img_scale, 0.025) * head_w_obs).mean()
+        # 5-point SMPL-X face landmarks (nose, L/R eye, L/R ear):
+        #   - Gentle absolute loss anchors head translation without pulling J15 downward into the chest
+        #   - Centroid-subtracted relative 5-pt shape loss directly supervises 3D head pitch/yaw/roll (mini-PnP!)
+        uv_face5, _ = project_world(face_5, t_cw_cur)
+        loss_2d_face_abs = (gm_loss((uv_face5 - obs_face5_xy) / img_scale, 0.028) * obs_face5_w).mean()
+        w5_sum = obs_face5_w.sum(dim=1, keepdim=True).clamp_min(1e-4)
+        pred_f5_c = (uv_face5 * obs_face5_w[:, :, None]).sum(dim=1, keepdim=True) / w5_sum[:, :, None]
+        obs_f5_c = (obs_face5_xy * obs_face5_w[:, :, None]).sum(dim=1, keepdim=True) / w5_sum[:, :, None]
+        loss_2d_face_rel = (
+            gm_loss(((uv_face5 - pred_f5_c) - (obs_face5_xy - obs_f5_c)) / img_scale, 0.015)
+            * obs_face5_w
+            * face5_rel_gate[:, None]
+        ).mean()
 
         uv_ank, _ = project_world(J55[:, ANK_SMPL, :], t_cw_cur)
         uv_sole, _ = project_world(sole_6, t_cw_cur)
@@ -1265,6 +1290,11 @@ def main() -> None:
         t_ant = torch.cross(t_lat, t_up, dim=-1)
         t_ant = t_ant / torch.linalg.norm(t_ant, dim=-1, keepdim=True).clamp_min(1e-6)
 
+        # IMPORTANT: detach torso/neck/head/leg collider centers & frame axes in loss_sdf so arm-vs-body
+        # anti-penetration ONLY pushes the offending arm/hand outward and NEVER shoves the head into the chest!
+        t_up_d = t_up.detach()
+        t_lat_d = t_lat.detach()
+        t_ant_d = t_ant.detach()
         c_torso_raw = torch.stack(
             [
                 J55[:, 0],
@@ -1276,13 +1306,13 @@ def main() -> None:
                 0.5 * (J55[:, 6] + J55[:, 9]),
             ],
             dim=1,
-        )
+        ).detach()
         # Shift ellipsoid centers anteriorly from the spine centerline toward the true ribcage/abdomen center
-        c_torso = c_torso_raw + TORSO_ANT_OFF[None, :, None] * t_ant[:, None, :]
+        c_torso = c_torso_raw + TORSO_ANT_OFF[None, :, None] * t_ant_d[:, None, :]
         rel_ht = c_H[:, :, None, :] - c_torso[:, None, :, :]
-        d_lat = (rel_ht * t_lat[:, None, None, :]).sum(dim=-1)
-        d_ap = (rel_ht * t_ant[:, None, None, :]).sum(dim=-1)
-        d_up = (rel_ht * t_up[:, None, None, :]).sum(dim=-1)
+        d_lat = (rel_ht * t_lat_d[:, None, None, :]).sum(dim=-1)
+        d_ap = (rel_ht * t_ant_d[:, None, None, :]).sum(dim=-1)
+        d_up = (rel_ht * t_up_d[:, None, None, :]).sum(dim=-1)
         rx_ht = R_ARM_BOTH[None, :, None] + R_TORSO_LAT[None, None, :]
         ry_ht = R_ARM_BOTH[None, :, None] + R_TORSO_AP[None, None, :]
         rz_ht = R_ARM_BOTH[None, :, None] + R_TORSO_UP[None, None, :]
@@ -1305,7 +1335,7 @@ def main() -> None:
                 0.45 * J55[:, 2] + 0.55 * J55[:, 5],
             ],
             dim=1,
-        )
+        ).detach()
         dist_other = torch.linalg.norm(c_H[:, :, None, :] - c_other[:, None, :, :], dim=-1)
         d_pen_other = F.relu(R_PAIR_OTHER[None, :, :] - dist_other)
         pen_other = other_pair_mask[None, :, :] * (d_pen_other**2 + 0.035 * d_pen_other)
@@ -1343,17 +1373,27 @@ def main() -> None:
         loss_knee_anat = (F.relu(-0.04 - Rb_k[:, :, 2, 1]) ** 2).mean() + (F.relu(0.94 - Rb_k[:, :, 0, 0]) ** 2).mean()
         # Cervical spine (neck j=12 -> idx 11, head j=15 -> idx 14) anatomical ROM barrier + chin-above-chest clearance
         loss_neck_anat = cervical_anatomy_barrier_loss(Rb_21[:, 11], Rb_21[:, 14])
-        # Direct 3D head-to-shoulder clearance: head joint (J55[:,15]) must stay >= 11.5cm above shoulder midpoint along torso up
-        sh_mid_s2 = 0.5 * (J55[:, 16] + J55[:, 17])
-        head_up_s2 = ((J55[:, 15] - sh_mid_s2) * t_up).sum(dim=-1)
-        head_ant_s2 = ((J55[:, 15] - sh_mid_s2) * t_ant).sum(dim=-1)
-        loss_chin_clear = (F.relu(0.115 - head_up_s2) ** 2).mean() + (F.relu(head_ant_s2 - 0.085) ** 2).mean()
+        # Direct 3D head-to-shoulder & head-to-neck-base clearance (rest SMPL-X: J15-sh_mid = +18.5cm up, +1.5cm ant;
+        # J15-J12 = +16.2cm up, +2.1cm ant). Detach reference origins so clearance lifts the head, not the shoulders.
+        sh_mid_s2 = (0.5 * (J55[:, 16] + J55[:, 17])).detach()
+        head_up_s2 = ((J55[:, 15] - sh_mid_s2) * t_up_d).sum(dim=-1)
+        head_ant_s2 = ((J55[:, 15] - sh_mid_s2) * t_ant_d).sum(dim=-1)
+        head_up_n2 = ((J55[:, 15] - J55[:, 12].detach()) * t_up_d).sum(dim=-1)
+        head_ant_n2 = ((J55[:, 15] - J55[:, 12].detach()) * t_ant_d).sum(dim=-1)
+        loss_chin_clear = (
+            (F.relu(0.155 - head_up_s2) ** 2).mean()
+            + (F.relu(head_ant_s2 - 0.055) ** 2).mean()
+            + (F.relu(0.145 - head_up_n2) ** 2).mean()
+            + (F.relu(head_ant_n2 - 0.060) ** 2).mean()
+        )
         # Mild upright regularizer on neck & head so missing/occluded face cues settle near natural posture
         eye_nh = torch.eye(3, device=device, dtype=dtype).view(1, 3, 3)
         loss_neck_neutral = ((Rb_21[:, 11] - eye_nh) ** 2).mean() + ((Rb_21[:, 14] - eye_nh) ** 2).mean()
 
         loss = (
-            12.0 * (loss_2d_body + 0.5 * loss_2d_head)
+            12.0 * loss_2d_body
+            + 2.5 * loss_2d_face_abs
+            + 14.0 * loss_2d_face_rel
             + 8.0 * loss_2d_foot
             + 10.0 * loss_2d_hand
             + 400.0 * loss_pen
@@ -1373,9 +1413,9 @@ def main() -> None:
             + 0.06 * loss_hand_pca_sm
             + 2.0 * loss_ang_limit
             + 35.0 * loss_knee_anat
-            + 45.0 * loss_neck_anat
-            + 120.0 * loss_chin_clear
-            + 0.04 * loss_neck_neutral
+            + 65.0 * loss_neck_anat
+            + 180.0 * loss_chin_clear
+            + 0.05 * loss_neck_neutral
         )
         loss.backward()
         optimizer.step()
@@ -1405,7 +1445,7 @@ def main() -> None:
         t_cw_opt = (t_cw_base_t + cam_t_delta).detach()
         tr_w_opt = tr_w_var.detach()
 
-        J55_pre, _, _, R_hl_opt, R_hr_opt = fk_world_55(Rg_opt, Rb_opt, z_L_var.detach(), z_R_var.detach(), tr_w_opt)
+        J55_pre, _, _, _, R_hl_opt, R_hr_opt = fk_world_55(Rg_opt, Rb_opt, z_L_var.detach(), z_R_var.detach(), tr_w_opt)
 
         u_L_np = (J_rest_opt[20] - J_rest_opt[18]).cpu().numpy()
         u_R_np = (J_rest_opt[21] - J_rest_opt[19]).cpu().numpy()
@@ -1419,7 +1459,7 @@ def main() -> None:
         )
         Rb_split = torch.from_numpy(Rb_split_np).to(device=device, dtype=dtype)
 
-        J55_post, _, tips_post, _, _ = fk_world_55(Rg_opt, Rb_split, z_L_var.detach(), z_R_var.detach(), tr_w_opt)
+        J55_post, _, tips_post, _, _, _ = fk_world_55(Rg_opt, Rb_split, z_L_var.detach(), z_R_var.detach(), tr_w_opt)
         st_err_mm = float(torch.linalg.norm(J55_post - J55_pre, dim=-1).max().item() * 1000.0)
         print(f"[SwingTwist] 65/35 forearm split max 55-joint delta = {st_err_mm:.6f} mm", flush=True)
 
@@ -1794,15 +1834,16 @@ def main() -> None:
 
             # Pure quadratic (C1-smooth, zero linear distortion at boundary) scaled to match loss_v (~1e-3)
             loss_a_sdf = (dpen4_t**2).sum(dim=(1, 2)).mean() + (dpen4_l**2).sum(dim=(1, 2)).mean()
-            # Stage 4 chin/head clearance guard in ANNY world frame (head bone sits ~16cm above shoulder_mid in neutral)
+            # Stage 4 chin/head clearance guard in ANNY world frame (head bone sits ~16-18cm above shoulder_mid in neutral)
             if s4_b_head is not None:
                 p_head_s4 = bp_w[:, s4_b_head]
                 sh_mid_s4 = (0.5 * (bp_w[:, s4_b_l_sh] + bp_w[:, s4_b_r_sh])).detach()
                 h_up_s4 = ((p_head_s4 - sh_mid_s4) * s4_up).sum(dim=-1)
                 h_ant_s4 = ((p_head_s4 - sh_mid_s4) * s4_ant).sum(dim=-1)
+                sc_h = float(np.clip(s_h, 0.88, 1.12))
                 loss_a_head_clear = (
-                    (F.relu(0.115 * float(np.clip(s_h, 0.88, 1.12)) - h_up_s4) ** 2).mean()
-                    + (F.relu(h_ant_s4 - 0.085 * float(np.clip(s_h, 0.88, 1.12))) ** 2).mean()
+                    (F.relu(0.145 * sc_h - h_up_s4) ** 2).mean()
+                    + (F.relu(h_ant_s4 - 0.055 * sc_h) ** 2).mean()
                 )
             else:
                 loss_a_head_clear = torch.zeros((), device=device, dtype=dtype)
@@ -1813,8 +1854,8 @@ def main() -> None:
         if s4_neck_est_t is not None and s4_neck_est_t.numel() > 0:
             R_nh_s4 = R_est[:, s4_neck_est_t]
             tr_nh_s4 = 0.5 * (R_nh_s4[..., 0, 0] + R_nh_s4[..., 1, 1] + R_nh_s4[..., 2, 2] - 1.0)
-            # Keep each ANNY neck/head segment within <= ~38 deg local bend + smooth angular velocity
-            loss_a_neck_rom = (F.relu(0.79 - tr_nh_s4) ** 2).mean()
+            # Keep each ANNY neck/head segment within <= ~30 deg local bend + smooth angular velocity
+            loss_a_neck_rom = (F.relu(0.86 - tr_nh_s4) ** 2).mean()
             loss_a_neck_sm = (F.relu(torch.linalg.norm(om_a[:, s4_neck_est_t], dim=-1) - 0.14 * s_fps) ** 2).mean()
         else:
             loss_a_neck_rom = torch.zeros((), device=device, dtype=dtype)
@@ -1826,9 +1867,9 @@ def main() -> None:
             + 80.0 * loss_a_contact
             + 100.0 * loss_a_stance
             + 90.0 * loss_a_skate
-            + 1.6 * loss_a_sdf
-            + 4.0 * loss_a_head_clear
-            + 0.08 * loss_a_neck_rom
+            + 2.4 * loss_a_sdf
+            + 6.0 * loss_a_head_clear
+            + 0.12 * loss_a_neck_rom
             + 0.6 * loss_a_neck_sm
             + 0.012 * loss_a_rot
             + 0.8 * loss_a_rot_hinge
