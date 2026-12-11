@@ -75,19 +75,19 @@ DEFAULT_BODYKUN_JOINT_NAMES = (
 # Relative radius multiplier against estimated local limb/joint surface distance so joints sit cleanly
 # at Body-kun mannequin seams (neither buried invisibly inside nor bulging like cartoon bubbles).
 BODYKUN_JOINT_STYLE = {
-    "shoulder_L": ("sphere", 0.044, 0.94),
-    "shoulder_R": ("sphere", 0.044, 0.94),
-    "elbow_L": ("sphere", 0.032, 1.04),
-    "elbow_R": ("sphere", 0.032, 1.04),
-    "wrist_L": ("sphere", 0.021, 1.05),
-    "wrist_R": ("sphere", 0.021, 1.05),
+    "shoulder_L": ("sphere", 0.044, 0.96),
+    "shoulder_R": ("sphere", 0.044, 0.96),
+    "elbow_L": ("sphere", 0.033, 1.08),
+    "elbow_R": ("sphere", 0.033, 1.08),
+    "wrist_L": ("sphere", 0.022, 1.06),
+    "wrist_R": ("sphere", 0.022, 1.06),
     "hip_L": ("sphere", 0.056, 0.90),
     "hip_R": ("sphere", 0.056, 0.90),
-    "knee_L": ("sphere", 0.041, 1.03),
-    "knee_R": ("sphere", 0.041, 1.03),
-    "ankle_L": ("sphere", 0.028, 1.04),
-    "ankle_R": ("sphere", 0.028, 1.04),
-    "waist": ("ring", 0.115, 1.015),
+    "knee_L": ("sphere", 0.043, 1.07),
+    "knee_R": ("sphere", 0.043, 1.07),
+    "ankle_L": ("sphere", 0.029, 1.06),
+    "ankle_R": ("sphere", 0.029, 1.06),
+    "waist": ("ring", 0.115, 0.98),
 }
 
 MANNEQUIN_PALETTE = {
@@ -548,24 +548,59 @@ def compute_bodykun_joint_radii(
     sample_idx = np.linspace(0, max(T - 1, 0), min(T, 9), dtype=np.int32)
 
     specs = {}
+    name_to_idx = {str(n): i for i, n in enumerate(names[:J])}
+    has_torso_frame = all(k in name_to_idx for k in ("shoulder_L", "shoulder_R", "hip_L", "hip_R"))
     for ji, name in enumerate(names[:J]):
         kind, base_r, mult = BODYKUN_JOINT_STYLE.get(str(name), ("sphere", 0.032, 1.02))
         local_r_samples = []
+        lat_r_samples = []
+        ap_r_samples = []
+        ant_off_samples = []
         for f in sample_idx:
             c = j_arr[f, ji]
             d = np.linalg.norm(v_arr[f] - c[None, :], axis=-1)
             if kind == "ring":
-                # Waist ring: vertices within +/-2.5cm vertically of waist joint
+                # Waist ring: fit exact elliptical cross-section + anterior center offset in torso local frame
+                # (ANNY spine03 sits near the posterior back, so a circular ring centered on spine03 floats off!)
+                if has_torso_frame:
+                    sh_l = j_arr[f, name_to_idx["shoulder_L"]]
+                    sh_r = j_arr[f, name_to_idx["shoulder_R"]]
+                    hp_l = j_arr[f, name_to_idx["hip_L"]]
+                    hp_r = j_arr[f, name_to_idx["hip_R"]]
+                    up = 0.5 * (sh_l + sh_r) - 0.5 * (hp_l + hp_r)
+                    n_up = float(np.linalg.norm(up))
+                    lat = sh_l - sh_r
+                    if n_up > 1e-4 and float(np.linalg.norm(lat)) > 1e-4:
+                        up = up / n_up
+                        lat = lat - float(np.dot(lat, up)) * up
+                        lat = lat / max(float(np.linalg.norm(lat)), 1e-6)
+                        ant = np.cross(lat, up)
+                        ant = ant / max(float(np.linalg.norm(ant)), 1e-6)
+                        rel = v_arr[f] - c[None, :]
+                        u_up = rel @ up
+                        u_lat = rel @ lat
+                        u_ant = rel @ ant
+                        band_mask = (np.abs(u_up) < 0.028) & (np.abs(u_lat) < 0.175) & (np.abs(u_ant) < 0.175)
+                        if int(band_mask.sum()) >= 20:
+                            bl = u_lat[band_mask]
+                            ba = u_ant[band_mask]
+                            rx = 0.5 * float(np.percentile(bl, 97) - np.percentile(bl, 3))
+                            ry = 0.5 * float(np.percentile(ba, 97) - np.percentile(ba, 3))
+                            cy = 0.5 * float(np.percentile(ba, 97) + np.percentile(ba, 3))
+                            lat_r_samples.append(rx)
+                            ap_r_samples.append(ry)
+                            ant_off_samples.append(cy)
+                            local_r_samples.append(0.5 * (rx + ry))
+                            continue
                 dz = np.abs(v_arr[f, :, 2] - c[2])
                 band = v_arr[f, dz < 0.025]
                 if band.shape[0] >= 16:
                     r_xy = np.linalg.norm(band[:, :2] - c[None, :2], axis=-1)
-                    # Exclude arms hanging near waist by taking inner 60th percentile within 18cm
                     core = r_xy[r_xy < 0.18]
                     if core.size >= 12:
                         local_r_samples.append(float(np.percentile(core, 75)))
             else:
-                # Local limb radius near joint = 20th percentile of nearest 36 surface vertices
+                # Local limb radius near joint = 35th percentile of nearest 36 surface vertices
                 k_near = min(36, d.size)
                 nearest = np.partition(d, k_near - 1)[:k_near]
                 local_r_samples.append(float(np.percentile(nearest, 35)))
@@ -576,11 +611,19 @@ def compute_bodykun_joint_radii(
             r_final = float(np.clip(r_est, base_r * 0.65, base_r * 1.35))
         else:
             r_final = float(base_r)
-        specs[str(name)] = {
+        spec_entry = {
             "index": int(ji),
             "kind": kind,
             "radius": r_final,
         }
+        if kind == "ring":
+            rx_f = float(np.clip(np.median(lat_r_samples) * mult, 0.085, 0.165)) if lat_r_samples else r_final
+            ry_f = float(np.clip(np.median(ap_r_samples) * mult, 0.065, 0.135)) if ap_r_samples else r_final * 0.72
+            ant_f = float(np.clip(np.median(ant_off_samples), -0.02, 0.075)) if ant_off_samples else 0.032
+            spec_entry["radius_lat"] = rx_f
+            spec_entry["radius_ap"] = ry_f
+            spec_entry["ant_offset"] = ant_f
+        specs[str(name)] = spec_entry
     return specs
 
 
@@ -619,15 +662,20 @@ def build_bodykun_joint_objects(
         r = cfg["radius"]
         loc0 = tuple(float(x) for x in bodykun_joints[0, ji])
         if cfg["kind"] == "ring":
+            # Build unit-radius torus in local (X=lat, Y=ant, Z=up) and scale X/Y to exact waist ellipse
             bpy.ops.mesh.primitive_torus_add(
-                major_segments=32,
+                major_segments=36,
                 minor_segments=12,
-                major_radius=r,
-                minor_radius=0.0085,
+                major_radius=1.0,
+                minor_radius=0.045,
                 location=loc0,
             )
             jobj = bpy.context.active_object
             jobj.name = f"BodykunJoint_{name}"
+            rx = float(cfg.get("radius_lat", r))
+            ry = float(cfg.get("radius_ap", r * 0.72))
+            # Keep vertical ring thickness ~0.55cm so it reads as a crisp Body-kun seam groove, never a hula hoop
+            jobj.scale = (rx, ry, 0.11)
         else:
             bpy.ops.mesh.primitive_uv_sphere_add(
                 segments=20,
@@ -639,24 +687,53 @@ def build_bodykun_joint_objects(
             jobj.name = f"BodykunJoint_{name}"
         jobj.data.polygons.foreach_set("use_smooth", [True] * len(jobj.data.polygons))
         jobj.data.materials.append(mat)
-        objs[name] = (jobj, ji, cfg["kind"])
+        objs[name] = (jobj, ji, cfg["kind"], cfg)
     return objs, specs
 
 
 def update_bodykun_joint_objects(joint_objs: dict, bodykun_joints_frame: np.ndarray):
-    """Update Body-kun joint object locations (and waist tilt) for frame f."""
+    """Update Body-kun joint object locations (and elliptical waist orientation + anterior offset) for frame f."""
     j_f = np.asarray(bodykun_joints_frame, dtype=np.float32)
-    idx_by_name = {name: ji for name, (_, ji, _) in joint_objs.items()}
-    for name, (jobj, ji, kind) in joint_objs.items():
-        jobj.location = Vector(j_f[ji].tolist())
-        if kind == "ring" and "shoulder_L" in idx_by_name and "shoulder_R" in idx_by_name and "hip_L" in idx_by_name and "hip_R" in idx_by_name:
-            sh_mid = 0.5 * (j_f[idx_by_name["shoulder_L"]] + j_f[idx_by_name["shoulder_R"]])
-            hip_mid = 0.5 * (j_f[idx_by_name["hip_L"]] + j_f[idx_by_name["hip_R"]])
-            up = sh_mid - hip_mid
+    idx_by_name = {name: item[1] for name, item in joint_objs.items()}
+    for name, item in joint_objs.items():
+        jobj, ji, kind = item[0], item[1], item[2]
+        cfg = item[3] if len(item) > 3 else {}
+        pos = j_f[ji].astype(np.float64)
+        if (
+            kind == "ring"
+            and "shoulder_L" in idx_by_name
+            and "shoulder_R" in idx_by_name
+            and "hip_L" in idx_by_name
+            and "hip_R" in idx_by_name
+        ):
+            sh_l = j_f[idx_by_name["shoulder_L"]].astype(np.float64)
+            sh_r = j_f[idx_by_name["shoulder_R"]].astype(np.float64)
+            hp_l = j_f[idx_by_name["hip_L"]].astype(np.float64)
+            hp_r = j_f[idx_by_name["hip_R"]].astype(np.float64)
+            up = 0.5 * (sh_l + sh_r) - 0.5 * (hp_l + hp_r)
+            lat = sh_l - sh_r
             n_up = float(np.linalg.norm(up))
-            if n_up > 1e-4:
-                up_v = Vector((up / n_up).tolist())
-                jobj.rotation_euler = Vector((0.0, 0.0, 1.0)).rotation_difference(up_v).to_euler()
+            n_lat = float(np.linalg.norm(lat))
+            if n_up > 1e-4 and n_lat > 1e-4:
+                up = up / n_up
+                lat = lat - float(np.dot(lat, up)) * up
+                lat = lat / max(float(np.linalg.norm(lat)), 1e-6)
+                ant = np.cross(lat, up)
+                ant = ant / max(float(np.linalg.norm(ant)), 1e-6)
+                ant_off = float(cfg.get("ant_offset", 0.032))
+                pos = pos + ant_off * ant
+                # Local axes: X=lat, Y=ant, Z=up (right-handed since cross(lat, up) = +ant -> det = -1, so use Y=-ant? Check!)
+                # Wait: cross(X, Y) = Z => cross(lat, ant) = -up, whereas cross(lat, -ant) = +up.
+                # Torus is symmetric in +/-Y, so using Y = -ant gives exact det=+1 right-handed rotation matrix!
+                rot_mat = Matrix(
+                    (
+                        (float(lat[0]), float(-ant[0]), float(up[0])),
+                        (float(lat[1]), float(-ant[1]), float(up[1])),
+                        (float(lat[2]), float(-ant[2]), float(up[2])),
+                    )
+                )
+                jobj.rotation_euler = rot_mat.to_euler()
+        jobj.location = Vector(pos.tolist())
 
 
 def configure_gpu(scene):

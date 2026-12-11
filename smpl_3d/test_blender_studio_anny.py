@@ -221,3 +221,28 @@ def test_compute_bodykun_joint_radii_clamps_to_anatomical_bounds():
         assert base_r * 0.65 - 1e-6 <= cfg["radius"] <= base_r * 1.35 + 1e-6
     assert 0.11 <= specs["waist"]["radius"] <= 0.135
 
+
+def test_compute_bodykun_waist_ring_tracks_elliptical_anterior_offset():
+    T = 6
+    theta = np.linspace(0, 2 * np.pi, 64, endpoint=False)
+    z_vals = np.linspace(0.95, 1.15, 9)
+    pts = []
+    # Elliptical torso: half_X=14cm, half_Y=9cm, shifted anterior (-Y) by 4cm from spine centerline
+    for z in z_vals:
+        for th in theta:
+            pts.append([0.14 * np.cos(th), -0.04 + 0.09 * np.sin(th), z])
+    verts = np.tile(np.asarray(pts, dtype=np.float32)[None, :, :], (T, 1, 1))
+
+    joints = np.zeros((T, len(DEFAULT_BODYKUN_JOINT_NAMES), 3), dtype=np.float32)
+    joints[:, 0, :] = [0.18, 0.0, 1.50]   # shoulder_L (+X)
+    joints[:, 1, :] = [-0.18, 0.0, 1.50]  # shoulder_R (-X)
+    joints[:, 6, :] = [0.10, 0.0, 0.95]   # hip_L
+    joints[:, 7, :] = [-0.10, 0.0, 0.95]  # hip_R
+    joints[:, 12, :] = [0.0, 0.0, 1.05]   # waist at spine (Y=0)
+
+    specs = compute_bodykun_joint_radii(verts, joints, joint_names=DEFAULT_BODYKUN_JOINT_NAMES)
+    w = specs["waist"]
+    assert w["radius_lat"] > w["radius_ap"] + 0.03
+    assert 0.03 <= w["ant_offset"] <= 0.05
+
+

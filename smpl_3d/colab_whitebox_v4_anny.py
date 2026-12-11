@@ -1037,9 +1037,9 @@ def main() -> None:
     R_ARM_HAND_ONE = torch.tensor(
         [
             0.036,  # elbow
-            0.022,  # wrist
-            0.015, 0.015, 0.014, 0.013, 0.013, 0.013, 0.012, 0.012, 0.014, 0.012,  # fingers
-            0.033, 0.029, 0.025,  # forearm samples (25%, 50%, 75%)
+            0.024,  # wrist
+            0.016, 0.016, 0.015, 0.014, 0.014, 0.014, 0.013, 0.013, 0.015, 0.013,  # fingers
+            0.034, 0.030, 0.026,  # forearm samples (25%, 50%, 75%)
             0.038,  # distal upper-arm (65% shoulder->elbow)
         ],
         device=device,
@@ -1049,46 +1049,46 @@ def main() -> None:
     R_HAND_ONLY = R_ARM_HAND_ONE[1:12]
     R_PAIR_HH = R_HAND_ONLY[:, None] + R_HAND_ONLY[None, :]
 
-    # Torso + pelvis + thigh capsule-equivalent sphere chain (in SMPL-X 55-joint space)
-    # Centerline: pelvis(0), spine1(3), spine2(6), spine3(9), neck(12), head(15)
-    # Plus lateral chest/hip/thigh segments built dynamically from joints each step:
-    #   [pelvis, spine1, spine2, spine3, neck, head,
-    #    mid_pelvis_s1, mid_s1_s2, mid_s2_s3,
-    #    chest_L, chest_R, hip_L, hip_R, thigh_L_hi, thigh_R_hi, thigh_L_mid, thigh_R_mid]
-    R_BODY_CAPS = torch.tensor(
+    # Torso + pelvis + thigh capsule-equivalent sphere chain (in SMPL-X 55-joint space).
+    # Note: human torso is an anteroposteriorly flatter ellipsoid (~14-16cm half-width X, ~9-11cm half-depth Y)
+    # whose surface sits ~3-4cm anterior to the spine centerline. We evaluate an anisotropic torso-frame ellipsoid
+    # SDF on the 9 centerline spine/pelvis nodes AND standard spherical SDF on neck/head/lateral chest/hips/thighs.
+    #   [0:pelvis, 1:spine1, 2:spine2, 3:spine3, 4:mid_p_s1, 5:mid_s1_s2, 6:mid_s2_s3] -> anisotropic torso ellipsoids
+    #   [7:neck, 8:head, 9:chest_L, 10:chest_R, 11:hip_L, 12:hip_R, 13:thigh_L_hi, 14:thigh_R_hi, 15:thigh_L_mid, 16:thigh_R_mid]
+    R_TORSO_LAT = torch.tensor([0.145, 0.132, 0.142, 0.150, 0.138, 0.136, 0.146], device=device, dtype=dtype)
+    R_TORSO_AP = torch.tensor([0.105, 0.095, 0.108, 0.118, 0.100, 0.102, 0.114], device=device, dtype=dtype)
+    R_TORSO_UP = torch.tensor([0.095, 0.090, 0.095, 0.100, 0.088, 0.090, 0.095], device=device, dtype=dtype)
+    TORSO_ANT_OFF = torch.tensor([0.010, 0.025, 0.032, 0.030, 0.018, 0.028, 0.032], device=device, dtype=dtype)
+    R_OTHER_CAPS = torch.tensor(
         [
-            0.118,  # pelvis (0)
-            0.115,  # spine1 (3)
-            0.122,  # spine2 (6)
-            0.128,  # spine3 (9)
             0.068,  # neck (12)
             0.098,  # head (15)
-            0.116,  # mid(pelvis, spine1)
-            0.118,  # mid(spine1, spine2)
-            0.125,  # mid(spine2, spine3)
-            0.092,  # chest_L (between spine3 & L_collar/shoulder)
-            0.092,  # chest_R
+            0.090,  # chest_L
+            0.090,  # chest_R
             0.095,  # hip_L (1)
             0.095,  # hip_R (2)
-            0.088,  # thigh_L_hi (0.25 hip->knee)
-            0.088,  # thigh_R_hi
-            0.076,  # thigh_L_mid (0.55 hip->knee)
-            0.076,  # thigh_R_mid
+            0.086,  # thigh_L_hi
+            0.086,  # thigh_R_hi
+            0.074,  # thigh_L_mid
+            0.074,  # thigh_R_mid
         ],
         device=device,
         dtype=dtype,
     )
     R_ARM_BOTH = torch.cat([R_ARM_HAND_ONE, R_ARM_HAND_ONE], dim=0)
-    R_PAIR_HB = R_ARM_BOTH[:, None] + R_BODY_CAPS[None, :]
-    # Mask out anatomically adjacent shoulder/upper-arm vs same-side upper chest/neck pairs to avoid false repulsion
+    R_PAIR_OTHER = R_ARM_BOTH[:, None] + R_OTHER_CAPS[None, :]
     n_arm_1 = R_ARM_HAND_ONE.shape[0]
-    hb_pair_mask = torch.ones((2 * n_arm_1, R_BODY_CAPS.shape[0]), device=device, dtype=dtype)
-    # Distal upper-arm (index 15 in each arm) should not be pushed by neck(4)/head(5)/same-side chest(9/10)
-    hb_pair_mask[15, [4, 5, 9]] = 0.0
-    hb_pair_mask[n_arm_1 + 15, [4, 5, 10]] = 0.0
-    # Same-side elbow (index 0) relaxed against same-side upper chest only slightly (0.5) so arm-down poses rest naturally
-    hb_pair_mask[0, 9] = 0.45
-    hb_pair_mask[n_arm_1 + 0, 10] = 0.45
+    other_pair_mask = torch.ones((2 * n_arm_1, R_OTHER_CAPS.shape[0]), device=device, dtype=dtype)
+    # Distal upper-arm (index 15 in each arm) should not be pushed by neck(0)/head(1)/same-side chest(2/3)
+    other_pair_mask[15, [0, 1, 2]] = 0.0
+    other_pair_mask[n_arm_1 + 15, [0, 1, 3]] = 0.0
+    # Same-side elbow (index 0) relaxed against same-side upper chest so arm-down poses rest naturally
+    other_pair_mask[0, 2] = 0.40
+    other_pair_mask[n_arm_1 + 0, 3] = 0.40
+    torso_pair_mask = torch.ones((2 * n_arm_1, R_TORSO_LAT.shape[0]), device=device, dtype=dtype)
+    # Distal upper-arm does not collide with upper spine centerline directly
+    torso_pair_mask[15, [3, 6]] = 0.25
+    torso_pair_mask[n_arm_1 + 15, [3, 6]] = 0.25
 
     # Joint-split anti-teleport wall: tight on torso/legs (kills depth flips), generous on elbows/wrists (preserves pops/punches)
     om_thresh_22 = torch.full((1, 22), 0.38 * s_fps, device=device, dtype=dtype)
@@ -1214,21 +1214,50 @@ def main() -> None:
         d_pen_hh = F.relu(R_PAIR_HH[None, :, :] - dist_hh)
         pen_hh = d_pen_hh**2 + 0.03 * d_pen_hh
 
-        # Full arm+hand vs torso/pelvis/chest/hip/thigh multi-sphere capsule chain
+        # Full arm+hand vs anisotropic torso ellipsoids + spherical neck/head/chest/hips/thighs
         c_H = torch.cat([c_L, c_R], dim=1)
-        c_B = torch.stack(
+        # Orthonormal torso frame per frame t: lat (R->L shoulder), up (pelvis->spine3), ant (front chest normal)
+        t_up = J55[:, 9] - J55[:, 0]
+        t_up = t_up / torch.linalg.norm(t_up, dim=-1, keepdim=True).clamp_min(1e-6)
+        t_lat = J55[:, 16] - J55[:, 17]
+        t_lat = t_lat - (t_lat * t_up).sum(dim=-1, keepdim=True) * t_up
+        t_lat = t_lat / torch.linalg.norm(t_lat, dim=-1, keepdim=True).clamp_min(1e-6)
+        # Right-handed cross(lat, up) points forward (+anterior) when lat = L_sh - R_sh and up = +Z
+        t_ant = torch.cross(t_lat, t_up, dim=-1)
+        t_ant = t_ant / torch.linalg.norm(t_ant, dim=-1, keepdim=True).clamp_min(1e-6)
+
+        c_torso_raw = torch.stack(
             [
                 J55[:, 0],
                 J55[:, 3],
                 J55[:, 6],
                 J55[:, 9],
-                J55[:, 12],
-                J55[:, 15],
                 0.5 * (J55[:, 0] + J55[:, 3]),
                 0.5 * (J55[:, 3] + J55[:, 6]),
                 0.5 * (J55[:, 6] + J55[:, 9]),
-                0.55 * J55[:, 9] + 0.45 * J55[:, 16],
-                0.55 * J55[:, 9] + 0.45 * J55[:, 17],
+            ],
+            dim=1,
+        )
+        # Shift ellipsoid centers anteriorly from the spine centerline toward the true ribcage/abdomen center
+        c_torso = c_torso_raw + TORSO_ANT_OFF[None, :, None] * t_ant[:, None, :]
+        rel_ht = c_H[:, :, None, :] - c_torso[:, None, :, :]
+        d_lat = (rel_ht * t_lat[:, None, None, :]).sum(dim=-1)
+        d_ap = (rel_ht * t_ant[:, None, None, :]).sum(dim=-1)
+        d_up = (rel_ht * t_up[:, None, None, :]).sum(dim=-1)
+        rx_ht = R_ARM_BOTH[None, :, None] + R_TORSO_LAT[None, None, :]
+        ry_ht = R_ARM_BOTH[None, :, None] + R_TORSO_AP[None, None, :]
+        rz_ht = R_ARM_BOTH[None, :, None] + R_TORSO_UP[None, None, :]
+        ell_ht = torch.sqrt((d_lat / rx_ht) ** 2 + (d_ap / ry_ht) ** 2 + (d_up / rz_ht) ** 2 + 1e-8)
+        # Approximate penetration depth in meters along the thin anteroposterior axis
+        d_pen_torso = F.relu(1.0 - ell_ht) * ry_ht
+        pen_torso = torso_pair_mask[None, :, :] * (d_pen_torso**2 + 0.04 * d_pen_torso)
+
+        c_other = torch.stack(
+            [
+                J55[:, 12],
+                J55[:, 15],
+                0.55 * J55[:, 9] + 0.45 * J55[:, 16] + 0.025 * t_ant,
+                0.55 * J55[:, 9] + 0.45 * J55[:, 17] + 0.025 * t_ant,
                 J55[:, 1],
                 J55[:, 2],
                 0.75 * J55[:, 1] + 0.25 * J55[:, 4],
@@ -1238,11 +1267,10 @@ def main() -> None:
             ],
             dim=1,
         )
-        dist_hb = torch.linalg.norm(c_H[:, :, None, :] - c_B[:, None, :, :], dim=-1)
-        # Linear + quadratic barrier gives crisp push-out even at 1-4cm shallow penetration
-        d_pen_hb = F.relu(R_PAIR_HB[None, :, :] - dist_hb)
-        pen_hb = hb_pair_mask[None, :, :] * (d_pen_hb**2 + 0.035 * d_pen_hb)
-        loss_sdf = pen_hh.sum(dim=(1, 2)).mean() + pen_hb.sum(dim=(1, 2)).mean()
+        dist_other = torch.linalg.norm(c_H[:, :, None, :] - c_other[:, None, :, :], dim=-1)
+        d_pen_other = F.relu(R_PAIR_OTHER[None, :, :] - dist_other)
+        pen_other = other_pair_mask[None, :, :] * (d_pen_other**2 + 0.035 * d_pen_other)
+        loss_sdf = pen_hh.sum(dim=(1, 2)).mean() + pen_torso.sum(dim=(1, 2)).mean() + pen_other.sum(dim=(1, 2)).mean()
 
         R_all_22 = torch.cat([Rg_w[:, None, :, :], Rb_21], dim=1)
         R_rel = torch.einsum("tjba,tjbc->tjac", R_all_22[:-1], R_all_22[1:])
@@ -1535,8 +1563,8 @@ def main() -> None:
     def softmin_t(z: torch.Tensor, tau: float = 0.005) -> torch.Tensor:
         return -tau * torch.logsumexp(-z / tau, dim=-1)
 
-    # Stage 4 ANNY-native torso/thigh capsule anti-penetration using ANNY bone_poses
-    # (prevents arm/hand re-penetration when retargeting to idol_slim or other phenotypes).
+    # Stage 4 ANNY-native anisotropic torso ellipsoid + hip/thigh anti-penetration using ANNY bone_poses
+    # (prevents arm/hand re-penetration when retargeting to idol_slim or other phenotypes without distorting PVE).
     bone_idx_map = {lbl: idx for idx, lbl in enumerate(bone_labels)}
 
     def _find_bone(*candidates: str) -> Optional[int]:
@@ -1556,8 +1584,10 @@ def main() -> None:
     s4_b_sp3 = _find_bone("spine03")
     s4_b_sp4 = _find_bone("spine04")
     s4_b_sp5 = _find_bone("spine05")
-    s4_b_pel_l = _find_bone("pelvis.L", "upperleg01.L")
-    s4_b_pel_r = _find_bone("pelvis.R", "upperleg01.R")
+    # IMPORTANT: pelvis.L/R bone head sits on the spine centerline (joint-pelvis), whereas upperleg01.L/R
+    # sits at the actual anatomical hip joint (~10cm lateral)! Always prefer upperleg01.L/R first.
+    s4_b_hip_l = _find_bone("upperleg01.L", "pelvis.L")
+    s4_b_hip_r = _find_bone("upperleg01.R", "pelvis.R")
     s4_b_kn_l = _find_bone("lowerleg01.L", "upperleg02.L")
     s4_b_kn_r = _find_bone("lowerleg01.R", "upperleg02.R")
     s4_b_l_mid = _find_bone("finger3-1.L", "finger2-1.L")
@@ -1576,31 +1606,35 @@ def main() -> None:
             s4_b_sp2,
             s4_b_sp3,
             s4_b_sp5,
-            s4_b_pel_l,
-            s4_b_pel_r,
+            s4_b_hip_l,
+            s4_b_hip_r,
             s4_b_kn_l,
             s4_b_kn_r,
         )
     )
     if use_s4_sdf:
+        # Forearm/wrist/palm collider radii (exclude elbow from upper-chest/shoulder to keep natural resting arms)
         s4_r_arm = torch.tensor(
-            [0.032, 0.028, 0.025, 0.022, 0.020, 0.018],  # elb, fa25, fa50, fa75, wri, palm
+            [0.026, 0.025, 0.022, 0.020, 0.018],  # fa25, fa50, fa75, wri, palm
             device=device,
             dtype=dtype,
         )
         s4_r_arm_both = torch.cat([s4_r_arm, s4_r_arm], dim=0)
-        # Scale body radii mildly by s_h so tall/short presets keep proportional clearance
-        s4_r_body = torch.tensor(
-            [0.112, 0.118, 0.114, 0.108, 0.088, 0.088, 0.086, 0.086, 0.074, 0.074],
-            device=device,
-            dtype=dtype,
-        ) * float(np.clip(s_h, 0.85, 1.15))
-        s4_r_pair = s4_r_arm_both[:, None] + s4_r_body[None, :]
-        s4_pair_mask = torch.ones_like(s4_r_pair)
-        # Relax elbow vs same-side upper chest slightly
-        s4_pair_mask[0, 4] = 0.45
-        s4_pair_mask[6, 5] = 0.45
-        print("[ANNY-S4] Enabled ANNY-native forearm+hand vs torso/hip/thigh anti-penetration barrier", flush=True)
+        # Scale torso/limb radii mildly by s_h and preset weight (slim phenotypes have thinner torso)
+        w_pheno = float(render_pheno.get("weight", 0.5))
+        slim_fac = float(np.clip(0.84 + 0.32 * w_pheno, 0.82, 1.15)) * float(np.clip(s_h, 0.88, 1.12))
+        # Anisotropic torso ellipsoids: [spine01(upper chest), spine02(mid chest), spine03(waist), mid(spine04,spine05)(pelvis)]
+        s4_torso_lat = torch.tensor([0.145, 0.140, 0.122, 0.140], device=device, dtype=dtype) * slim_fac
+        s4_torso_ap = torch.tensor([0.110, 0.105, 0.088, 0.098], device=device, dtype=dtype) * slim_fac
+        s4_torso_up = torch.tensor([0.095, 0.095, 0.085, 0.095], device=device, dtype=dtype) * float(np.clip(s_h, 0.88, 1.12))
+        s4_torso_ant = torch.tensor([0.032, 0.035, 0.038, 0.016], device=device, dtype=dtype) * slim_fac
+        # Hip + thigh spheres: [hip_L, hip_R, thigh_L, thigh_R]
+        s4_r_leg = torch.tensor([0.082, 0.082, 0.070, 0.070], device=device, dtype=dtype) * slim_fac
+        s4_r_pair_leg = s4_r_arm_both[:, None] + s4_r_leg[None, :]
+        print(
+            f"[ANNY-S4] Enabled ANNY-native anisotropic torso+thigh anti-penetration barrier (slim_fac={slim_fac:.3f})",
+            flush=True,
+        )
 
     t_jopt = time.time()
     for step in range(N_STEPS_S4):
@@ -1651,13 +1685,11 @@ def main() -> None:
             p_rp = bp_w[:, s4_b_r_mid] if s4_b_r_mid is not None else (p_rw + 0.30 * (p_rw - p_re))
             s4_c_arm = torch.stack(
                 [
-                    p_le,
                     0.75 * p_le + 0.25 * p_lw,
                     0.50 * p_le + 0.50 * p_lw,
                     0.25 * p_le + 0.75 * p_lw,
                     p_lw,
                     p_lp,
-                    p_re,
                     0.75 * p_re + 0.25 * p_rw,
                     0.50 * p_re + 0.50 * p_rw,
                     0.25 * p_re + 0.75 * p_rw,
@@ -1668,26 +1700,42 @@ def main() -> None:
             )
             p_s1, p_s2, p_s3, p_s5 = bp_w[:, s4_b_sp1], bp_w[:, s4_b_sp2], bp_w[:, s4_b_sp3], bp_w[:, s4_b_sp5]
             p_s4 = bp_w[:, s4_b_sp4] if s4_b_sp4 is not None else 0.5 * (p_s3 + p_s5)
-            p_pl, p_pr = bp_w[:, s4_b_pel_l], bp_w[:, s4_b_pel_r]
+            p_hl, p_hr = bp_w[:, s4_b_hip_l], bp_w[:, s4_b_hip_r]
             p_kl, p_kr = bp_w[:, s4_b_kn_l], bp_w[:, s4_b_kn_r]
-            s4_c_body = torch.stack(
-                [
-                    p_s1,
-                    p_s2,
-                    p_s3,
-                    0.5 * (p_s4 + p_s5),
-                    0.55 * p_s2 + 0.45 * bp_w[:, s4_b_l_sh],
-                    0.55 * p_s2 + 0.45 * bp_w[:, s4_b_r_sh],
-                    p_pl,
-                    p_pr,
-                    0.65 * p_pl + 0.35 * p_kl,
-                    0.65 * p_pr + 0.35 * p_kr,
-                ],
-                dim=1,
+
+            # Orthonormal torso frame in world coords (detached so SDF pushes arms, not torso posture!)
+            s4_up = (p_s1 - p_s5).detach()
+            s4_up = s4_up / torch.linalg.norm(s4_up, dim=-1, keepdim=True).clamp_min(1e-6)
+            s4_lat = (bp_w[:, s4_b_l_sh] - bp_w[:, s4_b_r_sh]).detach()
+            s4_lat = s4_lat - (s4_lat * s4_up).sum(dim=-1, keepdim=True) * s4_up
+            s4_lat = s4_lat / torch.linalg.norm(s4_lat, dim=-1, keepdim=True).clamp_min(1e-6)
+            s4_ant = torch.cross(s4_lat, s4_up, dim=-1)
+            s4_ant = s4_ant / torch.linalg.norm(s4_ant, dim=-1, keepdim=True).clamp_min(1e-6)
+
+            # Detach torso/leg collider centers so penetration gradient moves the offending forearm/hand out
+            # instead of bending the whole torso away from vt_unique (which previously spiked Stage 4 PVE!).
+            s4_c_torso = (
+                torch.stack([p_s1, p_s2, p_s3, 0.5 * (p_s4 + p_s5)], dim=1).detach()
+                + s4_torso_ant[None, :, None] * s4_ant[:, None, :]
             )
-            s4_dist = torch.linalg.norm(s4_c_arm[:, :, None, :] - s4_c_body[:, None, :, :], dim=-1)
-            s4_dpen = F.relu(s4_r_pair[None, :, :] - s4_dist)
-            loss_a_sdf = (s4_pair_mask[None, :, :] * (s4_dpen**2 + 0.025 * s4_dpen)).sum(dim=(1, 2)).mean()
+            rel_s4 = s4_c_arm[:, :, None, :] - s4_c_torso[:, None, :, :]
+            d4_lat = (rel_s4 * s4_lat[:, None, None, :]).sum(dim=-1)
+            d4_ap = (rel_s4 * s4_ant[:, None, None, :]).sum(dim=-1)
+            d4_up = (rel_s4 * s4_up[:, None, None, :]).sum(dim=-1)
+            rx4 = s4_r_arm_both[None, :, None] + s4_torso_lat[None, None, :]
+            ry4 = s4_r_arm_both[None, :, None] + s4_torso_ap[None, None, :]
+            rz4 = s4_r_arm_both[None, :, None] + s4_torso_up[None, None, :]
+            ell4 = torch.sqrt((d4_lat / rx4) ** 2 + (d4_ap / ry4) ** 2 + (d4_up / rz4) ** 2 + 1e-8)
+            dpen4_t = F.relu(1.0 - ell4) * ry4
+
+            s4_c_leg = torch.stack(
+                [p_hl, p_hr, 0.65 * p_hl + 0.35 * p_kl, 0.65 * p_hr + 0.35 * p_kr], dim=1
+            ).detach()
+            dist4_l = torch.linalg.norm(s4_c_arm[:, :, None, :] - s4_c_leg[:, None, :, :], dim=-1)
+            dpen4_l = F.relu(s4_r_pair_leg[None, :, :] - dist4_l)
+
+            # Pure quadratic (C1-smooth, zero linear distortion at boundary) scaled to match loss_v (~1e-3)
+            loss_a_sdf = (dpen4_t**2).sum(dim=(1, 2)).mean() + (dpen4_l**2).sum(dim=(1, 2)).mean()
         else:
             loss_a_sdf = torch.zeros((), device=device, dtype=dtype)
 
@@ -1697,7 +1745,7 @@ def main() -> None:
             + 80.0 * loss_a_contact
             + 100.0 * loss_a_stance
             + 90.0 * loss_a_skate
-            + 18.0 * loss_a_sdf
+            + 0.35 * loss_a_sdf
             + 0.012 * loss_a_rot
             + 0.8 * loss_a_rot_hinge
             + 0.30 * loss_a_surf
