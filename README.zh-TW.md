@@ -19,11 +19,11 @@
 
 <table>
   <tr>
-    <td align="center" width="44%">
-      <img src="assets/pro_mannequin_cobalt_preview.gif" width="230" alt="免費 Colab 商業級鈷藍白模"><br>
-      <sub><b>1. 免費在 Colab 自製 3D 白模</b><br>無臉蛋頭 · 鈷藍霧面 · 平滑跟拍不偏左</sub>
+    <td align="center" width="46%">
+      <img src="assets/pro_mannequin_cobalt_tight3q_preview.gif" width="230" alt="免費 Colab 商業級近景 3/4 鈷藍白模"><br>
+      <sub><b>1. 免費在 Colab 自製近景 3/4 鈷藍白模</b><br>無臉蛋頭 · 鈷藍霧面 · 平滑跟拍不偏左<br><a href="assets/pro_mannequin_cobalt_tight3q.mp4">▶ 直接下載 10 秒近景藍模原片 MP4（720×1280，30fps）</a></sub>
     </td>
-    <td align="center" width="56%">
+    <td align="center" width="54%">
       <img src="assets/ep11_dual_world.gif" width="360" alt="3D 白模丟進 AI 影片生成"><br>
       <sub><b>2. 丟進 Google Flow / HappyWan / Seedance</b><br>完全一樣的舞步動作 → 任意換角色、服裝與場景</sub>
     </td>

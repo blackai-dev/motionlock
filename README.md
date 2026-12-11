@@ -19,11 +19,11 @@
 
 <table>
   <tr>
-    <td align="center" width="44%">
-      <img src="assets/pro_mannequin_cobalt_preview.gif" width="230" alt="Free Colab Pro 3D White-Model"><br>
-      <sub><b>1. Make your own 3D white-model for free</b><br>Faceless egg-head · Cobalt body · Smooth camera follow</sub>
+    <td align="center" width="46%">
+      <img src="assets/pro_mannequin_cobalt_tight3q_preview.gif" width="230" alt="Free Colab Pro Close-Up 3/4 Cobalt White-Model"><br>
+      <sub><b>1. Make your own 3D cobalt white-model for free</b><br>Close-up 3/4 portrait · Faceless egg-head · Smooth follow<br><a href="assets/pro_mannequin_cobalt_tight3q.mp4">▶ Download 10s raw close-up cobalt MP4 (720×1280, 30fps)</a></sub>
     </td>
-    <td align="center" width="56%">
+    <td align="center" width="54%">
       <img src="assets/ep11_dual_world.gif" width="360" alt="3D White-Model to AI Video"><br>
       <sub><b>2. Drop into Google Flow / HappyWan / Seedance</b><br>Exact same dance & motion → any character, outfit & world</sub>
     </td>
