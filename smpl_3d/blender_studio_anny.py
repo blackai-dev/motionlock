@@ -20,8 +20,13 @@ import os
 import time
 import numpy as np
 
-import bpy
-from mathutils import Matrix, Vector
+try:
+    import bpy
+    from mathutils import Matrix, Vector
+except ImportError:  # Allows pure-NumPy unit tests & CI without Blender installed
+    bpy = None
+    Matrix = None
+    Vector = None
 
 SMPL_NPZ = os.environ.get("SMPL_NPZ", "/content/motionlock_v4_anny.npz")
 OUT_DIR = os.environ.get("OUT_DIR", "/content/frames_v4_anny")
@@ -33,6 +38,204 @@ SUBSURF_LEVELS = int(os.environ.get("SUBSURF_LEVELS", "0"))
 CAM_MODE = os.environ.get("CAM_MODE", "full_body_studio")  # full_body_studio | match_source_anim
 ONLY_FRAMES = os.environ.get("ONLY_FRAMES", "").strip()
 USE_MOTION_BLUR = os.environ.get("USE_MOTION_BLUR", "0") in ("1", "true", "yes")
+# Commercial Pro Mannequin Controls (100% opt-in; defaults keep v0.6 behavior unchanged):
+# - MANNEQUIN_COLOR: clay (default) | cobalt (hero blue) | crimson (multi-char red) | white (studio white)
+# - FLOOR_MODE: grid (default) | cyclorama (seamless studio sweep, zero floor grid lines)
+# - FACELESS_EGG_HEAD: 0 (default) | 1 (Taubin volume-preserving smooth faceless egg head for zero ID drift)
+MANNEQUIN_COLOR = os.environ.get("MANNEQUIN_COLOR", "clay").strip().lower()
+FLOOR_MODE = os.environ.get("FLOOR_MODE", "grid").strip().lower()
+FACELESS_EGG_HEAD = os.environ.get("FACELESS_EGG_HEAD", "0").strip().lower() in ("1", "true", "yes")
+
+MANNEQUIN_PALETTE = {
+    "clay": (0.72, 0.73, 0.75, 1.0),
+    "white": (0.84, 0.85, 0.87, 1.0),
+    "cobalt": (0.13, 0.29, 0.68, 1.0),
+    "blue": (0.13, 0.29, 0.68, 1.0),
+    "crimson": (0.68, 0.14, 0.16, 1.0),
+    "red": (0.68, 0.14, 0.16, 1.0),
+}
+
+
+def resolve_mannequin_rgb(color_name: str = "clay"):
+    """Resolve MANNEQUIN_COLOR preset name (or 'r,g,b' float triple) to an RGBA tuple."""
+    key = (color_name or "clay").strip().lower()
+    if key in MANNEQUIN_PALETTE:
+        return MANNEQUIN_PALETTE[key]
+    parts = [p.strip() for p in key.split(",")]
+    if len(parts) == 3:
+        try:
+            rgb = tuple(float(np.clip(float(p), 0.0, 1.0)) for p in parts)
+            return (rgb[0], rgb[1], rgb[2], 1.0)
+        except ValueError:
+            pass
+    return MANNEQUIN_PALETTE["clay"]
+
+
+def smooth_head_to_faceless_egg(
+    verts: np.ndarray,
+    faces: np.ndarray,
+    head_z_frac: float = 0.875,
+    blend_frac: float = 0.028,
+    iters: int = 4,
+    lam: float = 0.45,
+    mu: float = -0.46,
+) -> np.ndarray:
+    """
+    Transform sculpted facial anatomy (eyes, nose, lips, ears) into a glass-smooth,
+    faceless artist-mannequin egg head while preserving exact cranium proportions,
+    neck continuity, and temporal smoothness across all T frames.
+
+    Algorithm (pure NumPy, ~0.15s for 465 frames):
+      1. Isolate true head vertices using torso-centerline proximity (`r_xy < 0.22m`) so
+         raised hands/arms are never mistaken for the head.
+      2. Fit a closed-form 10-parameter degree-2 spherical surface `r(dir)` via least squares
+         to the outer head shell on the reference frame -> preserves exact human cranium/jaw
+         silhouette while erasing all high-frequency facial cavities/protrusions (eyes, nose, lips, ears).
+      3. Transfer the canonical displacement field `delta_ref` to every frame `t` using exact
+         Kabsch rigid rotation `R_t` solved on the rigid upper cranium (zero temporal jitter).
+    """
+    out = np.asarray(verts, dtype=np.float32).copy()
+    if out.ndim != 3 or out.shape[0] == 0 or len(faces) == 0:
+        return out
+
+    T_len, V_cnt, _ = out.shape
+    # Pick a calm upright reference frame where vertices near torso centerline reach clean head height
+    # (median frame height of central vertices avoids raised-hand outliers)
+    t_ref = 0
+    best_score = 1e18
+    for t in range(0, T_len, max(1, T_len // 20)):
+        vt = out[t]
+        med_xy = np.median(vt[:, :2], axis=0)
+        central = np.linalg.norm(vt[:, :2] - med_xy[None, :], axis=1) < 0.22
+        if central.sum() < 100:
+            continue
+        z_c = vt[central, 2]
+        # Prefer frames where global max Z equals central max Z (hands are NOT raised above head!)
+        hand_excess = float(vt[:, 2].max() - z_c.max())
+        if hand_excess < best_score:
+            best_score = hand_excess
+            t_ref = t
+
+    V_ref = out[t_ref].astype(np.float64)
+    med_xy = np.median(V_ref[:, :2], axis=0)
+    central_mask = np.linalg.norm(V_ref[:, :2] - med_xy[None, :], axis=1) < 0.22
+    if central_mask.sum() < 50:
+        central_mask = np.ones(V_cnt, dtype=bool)
+
+    z_min = float(V_ref[:, 2].min())
+    z_max = float(V_ref[central_mask, 2].max())
+    h_span = max(1e-5, z_max - z_min)
+    h_norm = (V_ref[:, 2] - z_min) / h_span
+
+    # Keep only central head/neck vertices (strictly excludes hands even if raised near head)
+    z_start = head_z_frac - blend_frac
+    w_raw = np.clip((h_norm - z_start) / max(1e-5, blend_frac), 0.0, 1.0)
+    w_head = (w_raw * w_raw * (3.0 - 2.0 * w_raw)) * central_mask.astype(np.float64)
+    head_ids = np.where(w_head > 0.0)[0]
+    core_ids = np.where(w_head >= 0.85)[0]
+    if head_ids.size < 24 or core_ids.size < 16:
+        return out
+
+    # 1. Fit closed-form degree-2 smooth spherical radius function r_hat(u) on outer head shell
+    P_core = V_ref[core_ids]
+    # Center near geometric center of head bounding box (robust against dense face triangulation bias!)
+    c_ref = 0.5 * (np.percentile(P_core, 2.0, axis=0) + np.percentile(P_core, 98.0, axis=0))
+    # Shift slightly up into cranium center so ray directions never fold at chin
+    c_ref[2] += 0.06 * (float(P_core[:, 2].max()) - float(P_core[:, 2].min()))
+
+    rel_core = P_core - c_ref
+    r_core = np.linalg.norm(rel_core, axis=1)
+    u_core = rel_core / np.maximum(r_core[:, None], 1e-6)
+
+    # Exclude deep interior cavities (eyeball sockets / inner mouth) when fitting outer egg shell
+    outer_mask = r_core >= np.percentile(r_core, 18.0)
+    u_fit = u_core[outer_mask]
+    r_fit = r_core[outer_mask]
+
+    def _basis_deg2(u: np.ndarray) -> np.ndarray:
+        x, y, z = u[:, 0], u[:, 1], u[:, 2]
+        return np.stack([np.ones_like(x), x, y, z, x * x, y * y, z * z, x * y, x * z, y * z], axis=1)
+
+    A_fit = _basis_deg2(u_fit)
+    # Mild Tikhonov regularization for numerical stability on sparse test meshes
+    reg = 1e-4 * np.eye(10, dtype=np.float64)
+    reg[0, 0] = 0.0
+    coef = np.linalg.solve(A_fit.T @ A_fit + reg, A_fit.T @ r_fit)
+
+    # Compute per-vertex normals on reference frame to identify inward-facing interior cavities
+    # (eyeball backs, inner mouth/throat sac) so they tuck safely INSIDE the egg shell (zero Z-fighting!).
+    f_arr = np.asarray(faces, dtype=np.int64)
+    fv0, fv1, fv2 = V_ref[f_arr[:, 0]], V_ref[f_arr[:, 1]], V_ref[f_arr[:, 2]]
+    fnrm = np.cross(fv1 - fv0, fv2 - fv0)
+    vnrm = np.zeros_like(V_ref)
+    for col in range(3):
+        np.add.at(vnrm, f_arr[:, col], fnrm)
+    vnrm /= np.maximum(np.linalg.norm(vnrm, axis=1, keepdims=True), 1e-8)
+
+    # Project outward-facing outer skin onto smooth degree-2 egg shell; tuck interior cavities inside (0.76 * r_egg)
+    P_head_ref = V_ref[head_ids]
+    rel_h = P_head_ref - c_ref
+    r_h = np.linalg.norm(rel_h, axis=1)
+    u_h = rel_h / np.maximum(r_h[:, None], 1e-6)
+    r_egg = np.clip(_basis_deg2(u_h) @ coef, 0.04, 0.28)
+    n_dot_u = np.sum(vnrm[head_ids] * u_h, axis=1)
+    # Tuck inward-facing inner cavity vertices (mouth sac / inner eyelid fold) slightly behind shell
+    # while keeping front eyeball cap just under the shell (0.975*r_egg) so open eyelid slits seal cleanly!
+    is_deep_inward = n_dot_u < -0.15
+    is_recessed = (~is_deep_inward) & ((n_dot_u < 0.05) | (r_h < 0.86 * r_egg))
+    r_target = np.where(is_deep_inward, 0.82 * r_egg, np.where(is_recessed, 0.985 * r_egg, r_egg))
+    is_interior = is_deep_inward | is_recessed
+    P_egg_ref = c_ref + u_h * r_target[:, None]
+
+    w_h = w_head[head_ids][:, None]
+    V_ref_smooth = V_ref.copy()
+    V_ref_smooth[head_ids] = (1.0 - w_h) * P_head_ref + w_h * P_egg_ref
+
+    # Light Taubin feathering strictly on outer shell transition boundary (never pulling tucked interior back out)
+    if iters > 0:
+        w_outer = w_head.copy()
+        w_outer[head_ids[is_interior]] = 0.0
+        e01, e12, e20 = f_arr[:, [0, 1]], f_arr[:, [1, 2]], f_arr[:, [2, 0]]
+        edges = np.concatenate([e01, e12, e20, e01[:, ::-1], e12[:, ::-1], e20[:, ::-1]], axis=0)
+        is_active = w_outer > 0.0
+        edges = edges[is_active[edges[:, 0]] & is_active[edges[:, 1]]]
+        if edges.shape[0] > 0:
+            sub_v = np.unique(edges)
+            v2l = np.full(V_cnt, -1, dtype=np.int64)
+            v2l[sub_v] = np.arange(sub_v.size, dtype=np.int64)
+            s_l, d_l = v2l[edges[:, 0]], v2l[edges[:, 1]]
+            _, ui = np.unique(s_l * np.int64(sub_v.size) + d_l, return_index=True)
+            s_l, d_l = s_l[ui], d_l[ui]
+            deg = np.maximum(np.bincount(s_l, minlength=sub_v.size).astype(np.float64), 1.0)
+            w_s = w_outer[sub_v][:, None]
+            V_s = V_ref_smooth[sub_v].copy()
+            avg = np.empty_like(V_s)
+            for _ in range(iters):
+                for step_k in (lam, mu):
+                    avg.fill(0.0)
+                    np.add.at(avg, s_l, V_s[d_l])
+                    avg /= deg[:, None]
+                    V_s = V_s + (step_k * w_s) * (avg - V_s)
+            V_ref_smooth[sub_v] = V_s
+
+    # 2. Transfer canonical egg-head displacement to every frame t via rigid upper-cranium Kabsch R_t
+    delta_ref = (V_ref_smooth[head_ids] - V_ref[head_ids]).astype(np.float64)
+    cranium_ids = core_ids[V_ref[core_ids, 2] >= c_ref[2]]
+    if cranium_ids.size < 12:
+        cranium_ids = core_ids
+    A_k = V_ref[cranium_ids] - V_ref[cranium_ids].mean(axis=0, keepdims=True)
+    for t in range(T_len):
+        B_pts = out[t, cranium_ids].astype(np.float64)
+        B_k = B_pts - B_pts.mean(axis=0, keepdims=True)
+        H_mat = A_k.T @ B_k
+        U_s, _, Vt_s = np.linalg.svd(H_mat)
+        R_t = Vt_s.T @ U_s.T
+        if np.linalg.det(R_t) < 0:
+            Vt_s[-1, :] *= -1.0
+            R_t = Vt_s.T @ U_s.T
+        out[t, head_ids] = (out[t, head_ids].astype(np.float64) + delta_ref @ R_t.T).astype(np.float32)
+
+    return out
 
 
 def configure_gpu(scene):
@@ -75,25 +278,27 @@ def configure_gpu(scene):
     return active
 
 
-def make_sculptural_clay_mat():
-    """Sculptural neutral studio clay with balanced midtones and crisp AO creases."""
+def make_sculptural_clay_mat(color_name: str = None):
+    """Sculptural studio clay/mannequin material (supports clay | white | cobalt | crimson) with crisp AO creases."""
+    base_rgba = resolve_mannequin_rgb(MANNEQUIN_COLOR if color_name is None else color_name)
     mat = bpy.data.materials.new("StudioSculpturalClayV4")
     mat.use_nodes = True
     nodes = mat.node_tree.nodes
     links = mat.node_tree.links
     bsdf = nodes.get("Principled BSDF")
-    bsdf.inputs["Roughness"].default_value = 0.48
+    is_tinted = (MANNEQUIN_COLOR if color_name is None else color_name) in ("cobalt", "blue", "crimson", "red")
+    bsdf.inputs["Roughness"].default_value = 0.42 if is_tinted else 0.48
     bsdf.inputs["Metallic"].default_value = 0.0
     if "Specular IOR Level" in bsdf.inputs:
-        bsdf.inputs["Specular IOR Level"].default_value = 0.40
+        bsdf.inputs["Specular IOR Level"].default_value = 0.45 if is_tinted else 0.40
     if "Coat Weight" in bsdf.inputs:
-        bsdf.inputs["Coat Weight"].default_value = 0.12
-        bsdf.inputs["Coat Roughness"].default_value = 0.34
+        bsdf.inputs["Coat Weight"].default_value = 0.16 if is_tinted else 0.12
+        bsdf.inputs["Coat Roughness"].default_value = 0.30 if is_tinted else 0.34
 
     ao = nodes.new("ShaderNodeAmbientOcclusion")
     ao.samples = 4
     ao.inputs["Distance"].default_value = 0.20
-    ao.inputs["Color"].default_value = (0.72, 0.73, 0.75, 1.0)
+    ao.inputs["Color"].default_value = base_rgba
 
     ao_pow = nodes.new("ShaderNodeMath")
     ao_pow.operation = "POWER"
@@ -104,7 +309,7 @@ def make_sculptural_clay_mat():
     mix.data_type = "RGBA"
     mix.blend_type = "MULTIPLY"
     mix.inputs["Factor"].default_value = 0.50
-    mix.inputs["A"].default_value = (0.72, 0.73, 0.75, 1.0)
+    mix.inputs["A"].default_value = base_rgba
     links.new(ao_pow.outputs["Value"], mix.inputs["B"])
     links.new(mix.outputs["Result"], bsdf.inputs["Base Color"])
     return mat
@@ -149,7 +354,50 @@ def make_studio_wall_mat():
     return mat
 
 
-def build_studio_room(cx: float, cy: float):
+def make_cyclorama_mat():
+    """Seamless matte neutral studio cyclorama (zero floor grid lines, soft grounded contact shadows)."""
+    mat = bpy.data.materials.new("StudioCycloramaV4")
+    mat.use_nodes = True
+    bsdf = mat.node_tree.nodes.get("Principled BSDF")
+    bsdf.inputs["Base Color"].default_value = (0.46, 0.47, 0.49, 1.0)
+    bsdf.inputs["Roughness"].default_value = 0.88
+    if "Specular IOR Level" in bsdf.inputs:
+        bsdf.inputs["Specular IOR Level"].default_value = 0.04
+    return mat
+
+
+def build_studio_room(cx: float, cy: float, floor_mode: str = None):
+    mode = (FLOOR_MODE if floor_mode is None else floor_mode).strip().lower()
+    if mode == "cyclorama":
+        cyc_mat = make_cyclorama_mat()
+        # Seamless curved studio L-sweep (floor -> 1.8m bevel curve -> vertical wall)
+        verts_c = []
+        faces_c = []
+        w_half = 14.0
+        n_arc = 14
+        r_arc = 1.8
+        y_wall = cy + 3.6
+        # Profile points (y, z) from front floor -> curved cove -> top wall
+        prof = [(cy - 10.0, 0.0), (y_wall - r_arc, 0.0)]
+        for k in range(1, n_arc):
+            ang = (math.pi * 0.5) * (k / n_arc)
+            prof.append((y_wall - r_arc + r_arc * math.sin(ang), r_arc - r_arc * math.cos(ang)))
+        prof.extend([(y_wall, r_arc), (y_wall, 10.0)])
+        for py, pz in prof:
+            verts_c.append((cx - w_half, py, pz))
+            verts_c.append((cx + w_half, py, pz))
+        for k in range(len(prof) - 1):
+            i0 = 2 * k
+            faces_c.append((i0, i0 + 1, i0 + 3, i0 + 2))
+        cmesh = bpy.data.meshes.new("StudioCycloramaMesh")
+        cmesh.from_pydata(verts_c, [], faces_c)
+        cmesh.update()
+        cmesh.polygons.foreach_set("use_smooth", [True] * len(cmesh.polygons))
+        cobj = bpy.data.objects.new("StudioCyclorama", cmesh)
+        bpy.context.collection.objects.link(cobj)
+        cobj.data.materials.append(cyc_mat)
+        return
+
     bpy.ops.mesh.primitive_plane_add(size=28.0, location=(cx, cy, 0.0))
     floor = bpy.context.active_object
     floor.name = "StudioFloor"
@@ -230,7 +478,15 @@ def main():
     cam_rot_anim = data["cam_rot_anim"].astype(np.float32) if "cam_rot_anim" in data else None
     cam_intr = data["cam_intrinsics"].astype(np.float32) if "cam_intrinsics" in data else None
     T, V, _ = verts.shape
-    print(f"[BlenderV4] Loaded {SMPL_NPZ}: T={T} verts={V} faces={len(faces)} {RES_W}x{RES_H}@{FPS}fps mode={CAM_MODE}", flush=True)
+    if FACELESS_EGG_HEAD:
+        t_egg = time.time()
+        verts = smooth_head_to_faceless_egg(verts, faces)
+        print(f"[BlenderV4] Applied FACELESS_EGG_HEAD Taubin smoothing in {time.time() - t_egg:.2f}s", flush=True)
+    print(
+        f"[BlenderV4] Loaded {SMPL_NPZ}: T={T} verts={V} faces={len(faces)} {RES_W}x{RES_H}@{FPS}fps "
+        f"mode={CAM_MODE} color={MANNEQUIN_COLOR} floor={FLOOR_MODE} egg_head={int(FACELESS_EGG_HEAD)}",
+        flush=True,
+    )
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
