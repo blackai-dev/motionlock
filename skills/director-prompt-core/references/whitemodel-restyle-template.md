@@ -1,6 +1,6 @@
 # White-Model Video-Replacement Prompt Template (Commercial Pro Edition)
 
-> Distilled from commercial white-model choreography workflows (AIGC Zuo Jun) + MotionLock v4 Flow/HappyWan side-by-side tests (Dec 2026). Use whenever transforming a 3D white/cobalt mannequin reference video (`@原视频`) into a photorealistic actor in a new scene (`@角色图` + `@场景图片`).
+> Distilled from commercial white-model choreography workflows (AIGC Zuo Jun) + MotionLock v4 Flow/HappyWan side-by-side tests (Dec 2026) + multi-cut & body-neutral moderation discipline inspired by [DASungta/mannequin-master](https://github.com/DASungta/mannequin-master) (MIT). Use whenever transforming a 3D white/cobalt mannequin reference video (`@原视频`) into a photorealistic actor in a new scene (`@角色图` + `@场景图片`).
 
 ## Why Standard Prompts Fail on 3D White Models
 1. **Late-clip gray-wall leak** (e.g., 10s–15s on Google Flow): Describing the environment in text alone lets the model drift back toward the bright/gray studio wall behind the white model during turns or pull-backs.
@@ -37,15 +37,43 @@
 
 ---
 
+## Moderation-Safe Body & Wardrobe Boundary (Run Before Generating)
+
+- **Age-proportion only, zero sexualized body wording**: Describe mannequin/subject proportions strictly by age/stature, head-to-body ratio, shoulder width, and limb length (e.g., `adult athletic build`, `child around 11 with narrower shoulders`). Never write bust/waist/hip curves, `skin-tight`, `form-fitting`, `bodysuit`, `曲线`, `贴身`, `修身` — these words add zero motion fidelity and trigger false-positive moderation rejections (especially on dancewear or younger subjects).
+- **Plain wardrobe wording**: Describe neutral regular-fit tees, shorts, or trousers cleanly separated from skin/body.
+- **No actor/IP names in prompts**: Describe visible clothing and blocking, never real celebrity or copyrighted character names.
+
+---
+
+## Multi-Cut Timeline & Continuity Table (Fast-Cut / Multi-Shot Clips)
+
+When `@原视频` contains multiple camera cuts (run `python3 -m chain.cli cuts source.mp4 --sheet cuts.png` first to list exact cut timestamps), add a per-cut timeline and continuity handoff so the video model preserves every cut instead of merging shots into one continuous take:
+
+```text
+【多镜头切点时间表】（严格保留每个剪辑点、景别、机位与角色左右站位；极短镜头≤0.3秒也须单列）：
+- [0.00-1.20 秒]（镜头 1，中景，主角在左 / 配角在右）：起势动作与视线方向。
+- [1.20-2.10 秒]（镜头 2，近景切特写，主角居中）：手臂挥出与头部转向。
+- [末段]：完整播完原片最后一拍后保持结尾姿态，机位不变，不提前中断。
+
+【切点连戏表】（写入相邻两镜提示词，防止切镜后姿势/道具瞬移）：
+- 切点 镜头 1 → 镜头 2（1.20 秒）：
+  - 主角：镜 1 结尾姿态/手位/道具/视线 → 镜 2 开头必须承接的一致状态 → 镜 2 后续变化
+  - 环境/光照：延续同一 @场景图片 色调，不恢复亮灰背景
+```
+
+---
+
 ## Recommended MotionLock Blender Pro Render Flags (Zero Face-Drift / Zero Grid-Leak)
 
 ```bash
 FACELESS_EGG_HEAD=1 \
 FLOOR_MODE=cyclorama \
 MANNEQUIN_COLOR=cobalt \
+BODYKUN_JOINTS=0 \
 blender --background --python smpl_3d/blender_studio_anny.py
 ```
 
-- `FACELESS_EGG_HEAD=1`: Erases sculpted eyes/nose/lips/ears into a smooth artist-mannequin egg head (`~0.7s` for 465 frames, pure NumPy Kabsch rigid cranium transfer — zero temporal flicker).
+- `FACELESS_EGG_HEAD=1`: Erases sculpted eyes/nose/lips/ears into a smooth artist-mannequin egg head locked strictly to ANNY native head topology (zero hand contamination, zero temporal flicker).
 - `FLOOR_MODE=cyclorama`: Seamless curved studio cove (zero floor tile grid lines that could leak into real-world scenes).
 - `MANNEQUIN_COLOR=cobalt` (or `crimson` / `white` / `clay`): Color-codes the hero protagonist cleanly apart from white backup dancers in multi-character scenes.
+- `BODYKUN_JOINTS=1` *(optional)*: Adds Body-kun matte dark articulation spheres and a flush elliptical waist seam ring for crisp limb depth/twist cues on fast choreography.

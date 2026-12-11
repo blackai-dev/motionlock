@@ -6,6 +6,8 @@ Works on macOS and Linux with standard ffmpeg/ffprobe on PATH:
   - probe_video(): inspect resolution, fps, duration, frame count, audio stream
   - extract_last_frame(): pixel-exact final frame PNG for zero-seam I2V chaining
   - make_contact_sheet(): evenly spaced grid PNG for visual QA before extending
+  - compare_stack(): top/bottom or side-by-side comparison MP4 with accurate luma/chroma scaling
+  - detect_scene_cuts(): pure-FFmpeg cut-point detector + shot timeline + optional shot-midpoint sheet
   - stitch_chain(): frame-exact concat dropping duplicate frame 0 at joins
                     + smooth audio crossfades + broadcast loudness normalization
 """
@@ -13,6 +15,7 @@ Works on macOS and Linux with standard ffmpeg/ffprobe on PATH:
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -21,6 +24,8 @@ from pathlib import Path
 from typing import Sequence
 
 _SIZE_RE = re.compile(r"^([1-9]\d*)[x:]([1-9]\d*)$")
+_ACCURATE_SCALE_FLAGS = "accurate_rnd+full_chroma_int+full_chroma_inp"
+_PTS_TIME_RE = re.compile(r"pts_time:([0-9]+(?:\.[0-9]+)?)")
 
 
 def _run(cmd: list[str]) -> subprocess.CompletedProcess:
@@ -207,10 +212,204 @@ def make_contact_sheet(
     op.parent.mkdir(parents=True, exist_ok=True)
     _run([
         "ffmpeg", "-y", "-v", "error", "-i", str(video_path),
-        "-vf", f"select='{expr}',scale={tile_width}:{tile_h},tile={cols}x{rows}:padding=4:color=black",
+        "-vf", f"select='{expr}',scale={tile_width}:{tile_h}:flags={_ACCURATE_SCALE_FLAGS},tile={cols}x{rows}:padding=4:color=black",
         "-vsync", "0", "-frames:v", "1", str(op),
     ])
     return str(op.resolve())
+
+
+def _even(val: int) -> int:
+    return max(2, int(round(val)) // 2 * 2)
+
+
+def compare_stack(
+    video_a: str | os.PathLike,
+    video_b: str | os.PathLike,
+    out_mp4: str | os.PathLike,
+    layout: str = "hstack",
+    width: int | None = None,
+    height: int | None = None,
+    fps: float | None = None,
+    audio_from: str = "a",
+    crf: int = 17,
+) -> dict:
+    """
+    Stack two videos side-by-side ('hstack') or top/bottom ('vstack') for visual QA
+    (e.g. source reference vs 3D white-model).
+
+    Uses FFmpeg accurate_rnd+full_chroma_int+full_chroma_inp scaling throughout so
+    frames never suffer the ~1.5-level luma darkening caused by OpenCV decode/encode loops.
+    """
+    lay = (layout or "hstack").strip().lower()
+    if lay not in ("hstack", "vstack"):
+        raise ValueError(f"layout must be 'hstack' or 'vstack' (got {layout!r})")
+    aud = (audio_from or "a").strip().lower()
+    if aud not in ("a", "b", "none"):
+        raise ValueError(f"audio_from must be 'a', 'b', or 'none' (got {audio_from!r})")
+
+    pa = str(Path(video_a).resolve())
+    pb = str(Path(video_b).resolve())
+    info_a = probe_video(pa)
+    info_b = probe_video(pb)
+    target_fps = float(fps) if fps and fps > 0 else float(info_a["fps"] or 30.0)
+
+    if lay == "hstack":
+        panel_h = _even(height if height else info_a["height"])
+        if width:
+            panel_w = _even(width)
+            scale_expr = (
+                f"scale={panel_w}:{panel_h}:force_original_aspect_ratio=decrease:flags={_ACCURATE_SCALE_FLAGS},"
+                f"pad={panel_w}:{panel_h}:(ow-iw)/2:(oh-ih)/2:color=black"
+            )
+        else:
+            scale_expr = f"scale=-2:{panel_h}:flags={_ACCURATE_SCALE_FLAGS}"
+    else:
+        panel_w = _even(width if width else info_a["width"])
+        if height:
+            panel_h = _even(height)
+            scale_expr = (
+                f"scale={panel_w}:{panel_h}:force_original_aspect_ratio=decrease:flags={_ACCURATE_SCALE_FLAGS},"
+                f"pad={panel_w}:{panel_h}:(ow-iw)/2:(oh-ih)/2:color=black"
+            )
+        else:
+            scale_expr = f"scale={panel_w}:-2:flags={_ACCURATE_SCALE_FLAGS}"
+
+    filter_complex = (
+        f"[0:v]fps={target_fps:.6g},{scale_expr},setsar=1,setpts=PTS-STARTPTS[va];"
+        f"[1:v]fps={target_fps:.6g},{scale_expr},setsar=1,setpts=PTS-STARTPTS[vb];"
+        f"[va][vb]{lay}=inputs=2:shortest=1[vout]"
+    )
+
+    op = Path(out_mp4)
+    op.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg", "-y", "-v", "error",
+        "-i", pa, "-i", pb,
+        "-filter_complex", filter_complex,
+        "-map", "[vout]",
+    ]
+    if aud == "a" and info_a["has_audio"]:
+        cmd += ["-map", "0:a:0", "-c:a", "aac", "-b:a", "160k", "-shortest"]
+    elif aud == "b" and info_b["has_audio"]:
+        cmd += ["-map", "1:a:0", "-c:a", "aac", "-b:a", "160k", "-shortest"]
+    else:
+        cmd += ["-an"]
+
+    cmd += [
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf),
+        "-preset", "medium", "-movflags", "+faststart", str(op),
+    ]
+    _run(cmd)
+    meta = probe_video(op)
+    meta["layout"] = lay
+    meta["video_a"] = pa
+    meta["video_b"] = pb
+    return meta
+
+
+def detect_scene_cuts(
+    video_path: str | os.PathLike,
+    threshold: float = 0.35,
+    min_gap_sec: float = 0.2,
+    out_sheet_png: str | os.PathLike | None = None,
+    cols: int = 4,
+    tile_width: int = 360,
+) -> dict:
+    """
+    Detect camera cut timestamps in a video using FFmpeg's native scene-change filter
+    (zero extra Python dependencies) and build a per-shot timeline for multi-cut prompts.
+
+    Optionally renders a contact sheet showing one midpoint frame per detected shot.
+    """
+    if not (0.0 < float(threshold) < 1.0):
+        raise ValueError(f"threshold must be between 0 and 1 (got {threshold!r})")
+    if float(min_gap_sec) < 0.0:
+        raise ValueError(f"min_gap_sec must be >= 0 (got {min_gap_sec!r})")
+
+    vp = str(Path(video_path).resolve())
+    info = probe_video(vp)
+    fps = float(info["fps"] or 30.0)
+    duration = float(info["duration"] or 0.0)
+
+    proc = subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-v", "info", "-i", vp,
+            "-an", "-vf", f"select='gt(scene,{float(threshold):.4f})',showinfo",
+            "-vsync", "0", "-f", "null", "-",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Scene cut detection failed ({proc.returncode}): {proc.stderr.strip()}")
+
+    raw_times: list[float] = []
+    for line in proc.stderr.splitlines():
+        if "showinfo" not in line or "pts_time:" not in line:
+            continue
+        m = _PTS_TIME_RE.search(line)
+        if m:
+            raw_times.append(float(m.group(1)))
+
+    cuts: list[dict] = []
+    last_t = -1e9
+    for t in sorted(raw_times):
+        if t <= 0.05 or (duration > 0 and t >= duration - 0.05):
+            continue
+        if t - last_t < float(min_gap_sec):
+            continue
+        cuts.append({
+            "time_sec": round(t, 3),
+            "frame": int(round(t * fps)),
+        })
+        last_t = t
+
+    boundaries = [0.0] + [c["time_sec"] for c in cuts] + [round(duration, 3)]
+    shots: list[dict] = []
+    for idx in range(len(boundaries) - 1):
+        s, e = boundaries[idx], boundaries[idx + 1]
+        if e <= s and idx > 0:
+            continue
+        shots.append({
+            "shot_index": len(shots) + 1,
+            "start_sec": round(s, 3),
+            "end_sec": round(e, 3),
+            "duration_sec": round(max(0.0, e - s), 3),
+        })
+
+    sheet_path: str | None = None
+    if out_sheet_png is not None and shots:
+        total = max(1, int(info["nb_frames"]))
+        indices: list[int] = []
+        for sh in shots:
+            mid = 0.5 * (sh["start_sec"] + sh["end_sec"])
+            fidx = min(total - 1, max(0, int(round(mid * fps))))
+            if not indices or fidx != indices[-1]:
+                indices.append(fidx)
+        n_cols = max(1, min(int(cols), len(indices)))
+        n_rows = max(1, int(math.ceil(len(indices) / float(n_cols))))
+        tile_h = _even(tile_width * info["height"] / max(1, info["width"]))
+        expr = "+".join(f"eq(n,{idx})" for idx in indices)
+        op = Path(out_sheet_png)
+        op.parent.mkdir(parents=True, exist_ok=True)
+        _run([
+            "ffmpeg", "-y", "-v", "error", "-i", vp,
+            "-vf", f"select='{expr}',scale={_even(tile_width)}:{tile_h}:flags={_ACCURATE_SCALE_FLAGS},tile={n_cols}x{n_rows}:padding=4:color=black",
+            "-vsync", "0", "-frames:v", "1", str(op),
+        ])
+        sheet_path = str(op.resolve())
+
+    return {
+        "video": vp,
+        "fps": info["fps"],
+        "duration": info["duration"],
+        "threshold": float(threshold),
+        "min_gap_sec": float(min_gap_sec),
+        "cut_count": len(cuts),
+        "cuts": cuts,
+        "shots": shots,
+        "sheet_png": sheet_path,
+    }
 
 
 def stitch_chain(

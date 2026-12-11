@@ -97,7 +97,7 @@ python3 -m chain.cli mcp-config
 ```
 
 - **內建 Agent Skills（`skills/`）**：[`motionlock-colab-whitebox`](skills/motionlock-colab-whitebox/SKILL.md) · [`director-prompt-core`](skills/director-prompt-core/SKILL.md)（含 [5 段式白模二創提示詞](skills/director-prompt-core/references/whitemodel-restyle-template.md)）· [`motionlock-chain`](skills/motionlock-chain/SKILL.md)（`>20s` 尾幀串接）· [`acestep-colab-bgm`](skills/acestep-colab-bgm/SKILL.md)（免費 Colab 配樂）。
-- **批次 CLI 腳本**：[`smpl_3d/scripts/run_colab_v4.sh`](smpl_3d/scripts/run_colab_v4.sh)（支援 `CAM_MODE`、`STUDIO_CAM_FOLLOW`、`MANNEQUIN_COLOR`、`FACELESS_EGG_HEAD`、`FLOOR_MODE`）。
+- **批次 CLI 腳本**：[`smpl_3d/scripts/run_colab_v4.sh`](smpl_3d/scripts/run_colab_v4.sh)（支援 `CAM_MODE`、`STUDIO_CAM_FOLLOW`、`MANNEQUIN_COLOR`、`FACELESS_EGG_HEAD`、`FLOOR_MODE`、`BODYKUN_JOINTS`）· 驗收工具：`python3 -m chain.cli compare` 與 `cuts`。
 - **技術細節、數學規格與實驗工具**：[`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md) · [`docs/WHITEBOX_V4_MATH.md`](docs/WHITEBOX_V4_MATH.md) · [`PROMPTS.md`](PROMPTS.md)。
 
 ### 執行測試

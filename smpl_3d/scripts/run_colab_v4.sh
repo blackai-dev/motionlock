@@ -16,6 +16,11 @@ FOOT_START_FRAME="${FOOT_START_FRAME:-auto}"
 CAMERA_CUT_WINDOW="${CAMERA_CUT_WINDOW:-auto}"
 ALLOW_AIRBORNE="${ALLOW_AIRBORNE:-1}"
 RENDER_SAMPLES="${RENDER_SAMPLES:-16}"
+STUDIO_CAM_FOLLOW="${STUDIO_CAM_FOLLOW:-smooth}"
+MANNEQUIN_COLOR="${MANNEQUIN_COLOR:-clay}"
+FLOOR_MODE="${FLOOR_MODE:-grid}"
+FACELESS_EGG_HEAD="${FACELESS_EGG_HEAD:-0}"
+BODYKUN_JOINTS="${BODYKUN_JOINTS:-0}"
 GPU_ORDER="${GPU_ORDER:-A100 L4 T4}"
 MAX_ROUNDS="${MAX_ROUNDS:-6}"
 ROUND_SLEEP="${ROUND_SLEEP:-30}"
@@ -104,11 +109,16 @@ if [[ -f "${OUT_DIR}/v4_rtmpose_2d.npz" ]]; then
   upload_file "${OUT_DIR}/v4_rtmpose_2d.npz" "/content/v4_rtmpose_2d.npz"
 fi
 
-echo "[v4-e2e] Running colab_whitebox_v4_anny.py (preset=${ANNY_PRESET}, cam=${CAM_MODE}, fps=${TARGET_FPS})..."
+echo "[v4-e2e] Running colab_whitebox_v4_anny.py (preset=${ANNY_PRESET}, cam=${CAM_MODE}, follow=${STUDIO_CAM_FOLLOW}, color=${MANNEQUIN_COLOR}, egg=${FACELESS_EGG_HEAD}, bodykun=${BODYKUN_JOINTS}, fps=${TARGET_FPS})..."
 colab exec -s "${SESSION}" --timeout 1800 \
   --env "ANNY_PRESET=${ANNY_PRESET}" \
   --env "TARGET_FPS=${TARGET_FPS}" \
   --env "CAM_MODE=${CAM_MODE}" \
+  --env "STUDIO_CAM_FOLLOW=${STUDIO_CAM_FOLLOW}" \
+  --env "MANNEQUIN_COLOR=${MANNEQUIN_COLOR}" \
+  --env "FLOOR_MODE=${FLOOR_MODE}" \
+  --env "FACELESS_EGG_HEAD=${FACELESS_EGG_HEAD}" \
+  --env "BODYKUN_JOINTS=${BODYKUN_JOINTS}" \
   --env "FOOT_START_FRAME=${FOOT_START_FRAME}" \
   --env "CAMERA_CUT_WINDOW=${CAMERA_CUT_WINDOW}" \
   --env "ALLOW_AIRBORNE=${ALLOW_AIRBORNE}" \

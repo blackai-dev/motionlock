@@ -44,6 +44,7 @@ flag, along with the craft that preserves the scene:
 | Substance | medium | smoking, drunkenness, drugs, gambling as action | the empty glass, the ashtray already full, the deck of cards face down; the state shown by its trace |
 | Horror | medium | gore and the undead named as such | horror by absence: the chair that was empty, the second set of footsteps, the door that opens on its own, room tone dropping out |
 | Identity and symbols | high | real people, brands, logos, flags, currency, insignia | use original characters, unbranded objects, and no third-party trademarks, flags, or currency notes in frame |
+| Body & apparel cues | medium | sexualized body terms (bust/waist/hip curves, `skin-tight`, `bodysuit`, `曲线`, `贴身`, `修身`) on mannequins, dancers, or young subjects | describe build strictly by age-appropriate stature, shoulder width, and limb proportion, wearing plain regular-fit tee/shorts/trousers |
 
 Three medium hits stacked in one prompt behave like one high hit. Clip 03 of
 the first gallery draft is the record: a divorce agreement, a lawyer's office, a

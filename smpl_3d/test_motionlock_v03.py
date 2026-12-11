@@ -314,6 +314,7 @@ def test_colab_notebook_valid_nbformat_ast_and_early_npz_persist():
     assert "three_quarter_studio" in cell3_src
     assert "FACELESS_EGG_HEAD" in cell3_src
     assert "STUDIO_CAM_FOLLOW" in cell3_src
+    assert "BODYKUN_JOINTS" in cell3_src
 
     skill_path = repo_root / "skills" / "motionlock-colab-whitebox" / "SKILL.md"
     skill_md = skill_path.read_text(encoding="utf-8")

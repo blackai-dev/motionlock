@@ -97,7 +97,7 @@ python3 -m chain.cli mcp-config
 ```
 
 - **Agent Skills (`skills/`)**: [`motionlock-colab-whitebox`](skills/motionlock-colab-whitebox/SKILL.md) · [`director-prompt-core`](skills/director-prompt-core/SKILL.md) (incl. [5-block restyle template](skills/director-prompt-core/references/whitemodel-restyle-template.md)) · [`motionlock-chain`](skills/motionlock-chain/SKILL.md) (`>20s` tail-frame chaining) · [`acestep-colab-bgm`](skills/acestep-colab-bgm/SKILL.md) (free Colab AI BGM).
-- **Batch Colab CLI**: [`smpl_3d/scripts/run_colab_v4.sh`](smpl_3d/scripts/run_colab_v4.sh) (supports `CAM_MODE`, `STUDIO_CAM_FOLLOW`, `MANNEQUIN_COLOR`, `FACELESS_EGG_HEAD`, `FLOOR_MODE`).
+- **Batch Colab CLI**: [`smpl_3d/scripts/run_colab_v4.sh`](smpl_3d/scripts/run_colab_v4.sh) (supports `CAM_MODE`, `STUDIO_CAM_FOLLOW`, `MANNEQUIN_COLOR`, `FACELESS_EGG_HEAD`, `FLOOR_MODE`, `BODYKUN_JOINTS`) · QA CLI: `python3 -m chain.cli compare` & `cuts`.
 - **Full Technical Specs & Extra Scripts**: [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md) · [`docs/WHITEBOX_V4_MATH.md`](docs/WHITEBOX_V4_MATH.md) · [`PROMPTS.md`](PROMPTS.md).
 
 ### Run Tests
