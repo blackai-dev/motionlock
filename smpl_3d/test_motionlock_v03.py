@@ -298,20 +298,22 @@ def test_colab_notebook_valid_nbformat_ast_and_early_npz_persist():
     assert len(nb["cells"]) >= 4
 
     code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
-    assert len(code_cells) >= 2
+    assert len(code_cells) >= 3
     for cell in code_cells:
         src = "".join(cell["source"])
         ast.parse(src)
+        assert cell.get("metadata", {}).get("cellView") == "form"
 
     cell3_src = "".join(code_cells[-1]["source"])
-    # .npz copy to out_dir must occur BEFORE blender_smpl_fpv.py runs
-    idx_extract = cell3_src.index("colab_extract_gvhmr.py")
-    idx_npz_copy = cell3_src.index("shutil.copy2(npz_path, npz_dst)")
-    idx_blender = cell3_src.index("blender_smpl_fpv.py")
+    # Stage 1 (.npz) -> early Drive persist -> Stage 2 (Blender) must execute strictly in order
+    idx_extract = cell3_src.index("colab_whitebox_v4_anny.py")
+    idx_npz_copy = cell3_src.index("shutil.copy2(cached_npz, drive_out / cached_npz.name)")
+    idx_blender = cell3_src.index("blender_studio_anny.py")
     assert idx_extract < idx_npz_copy < idx_blender
-    assert "RENDER_ONLY_NPZ" in cell3_src
-    assert "FALLBACK_STATIC_CAM" in cell3_src
-    assert "FAST_T4" in cell3_src
+    assert "STYLE_PRESET" in cell3_src
+    assert "three_quarter_studio" in cell3_src
+    assert "FACELESS_EGG_HEAD" in cell3_src
+    assert "STUDIO_CAM_FOLLOW" in cell3_src
 
     skill_path = repo_root / "skills" / "motionlock-colab-whitebox" / "SKILL.md"
     skill_md = skill_path.read_text(encoding="utf-8")

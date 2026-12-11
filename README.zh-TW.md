@@ -84,9 +84,9 @@ python3 -m chain.cli mcp-config
 
 在**免費 Google Colab T4** 上直接跑完世界座標動捕（**GVHMR + 自動地面拉平 + 保跳躍腳部鎖定**）與無頭 Blender 4.2 Cycles 360° 繞拍白模。
 
-1. 點擊開啟：[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/blackai-dev/motionlock/blob/main/colab/MotionLock_Whitebox_Agy.ipynb)，並切到 **執行階段 → T4 GPU**。
-2. 把你的影片與 `SMPLX_NEUTRAL.npz`（依授權請至 [smpl-x.is.tue.mpg.de](https://smpl-x.is.tue.mpg.de/) 免費註冊下載，本 Repo 不附帶）放進 Google Drive。
-3. 執行 **Cell 1** 掛載 Drive 並裝好 Skill，接著可用 Colab 內建的 **Antigravity CLI（`agy`）** 下 `/motionlock-colab-whitebox`，或直接跑 **Cell 3**。
+1. 點擊開啟：[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/blackai-dev/motionlock/blob/main/colab/MotionLock_Whitebox_Agy.ipynb)，切到 **執行階段 → 變更執行階段類型 → T4 GPU**（亦支援 L4 / A100）。
+2. 按 **Step 1**（啟動 GPU）與 **Step 2**（點按鈕直接從電腦上傳 `.mp4` 與免費註冊下載的 `SMPLX_NEUTRAL.npz`：[smpl-x.is.tue.mpg.de](https://smpl-x.is.tue.mpg.de/)，免手動建 Drive 路徑）。
+3. 按 **Step 3**：下拉選 **1 個風格 Preset**（`Reels 3/4 鈷藍蛋頭＋平滑跟拍`／`全身無縫棚`／`原片運鏡`／`經典泥灰網格`）→ 算完自動下載白模 MP4＋附可直接貼進 Flow／HappyWan 的提示詞；換風格重拍會自動複用快取 `.npz`，不必重抽動作。
 
 > 內建 T4 防踩雷：GVHMR 抽完 `.npz` **立刻先備份進 Drive** 才進 Blender（也支援 `RENDER_ONLY_NPZ` 只出骨架）、`STATIC_CAM=0` 遇 `pycolmap` 不相容會自動降級不崩潰，Blender 預設開啟 OptiX/CUDA GPU 去噪（`FAST_T4=1`）。
 

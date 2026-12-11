@@ -652,8 +652,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--cam-mode",
         default=os.environ.get("CAM_MODE", "full_body_studio"),
-        choices=["full_body_studio", "match_source_anim"],
-        help="full_body_studio = full-body Z=0 floor view; match_source_anim = 1:1 animated source camera match",
+        choices=["full_body_studio", "three_quarter_studio", "match_source_anim"],
+        help="full_body_studio = full-body Z=0 floor view; three_quarter_studio = native 3/4 portrait; match_source_anim = 1:1 animated source camera match",
     )
     p.add_argument("--foot-start-frame", default=os.environ.get("FOOT_START_FRAME", "auto"))
     p.add_argument("--camera-cut-window", default=os.environ.get("CAMERA_CUT_WINDOW", "auto"))

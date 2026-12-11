@@ -84,9 +84,9 @@ Included Agent Skills (`skills/`):
 
 Extract world-grounded 3D motion (**GVHMR + automatic ground leveling + jump-preserving foot lock**) and render a 360° Blender Cycles white-model — all on a **free Google Colab T4**.
 
-1. Click **Open In Colab**: [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/blackai-dev/motionlock/blob/main/colab/MotionLock_Whitebox_Agy.ipynb) and pick **Runtime → T4 GPU**.
-2. Upload your clip + `SMPLX_NEUTRAL.npz` (free registration at [smpl-x.is.tue.mpg.de](https://smpl-x.is.tue.mpg.de/) — never bundled per license) to Google Drive.
-3. Run **Cell 1** to mount Drive & install the skill, then either invoke `/motionlock-colab-whitebox` in Colab's built-in **Antigravity CLI (`agy`)** or run **Cell 3** directly.
+1. Click **Open In Colab**: [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/blackai-dev/motionlock/blob/main/colab/MotionLock_Whitebox_Agy.ipynb) and switch **Runtime → Change runtime type → T4 GPU** (L4 / A100 also supported).
+2. Click Play on **Step 1** (boot GPU) and **Step 2** (browser upload button for your `.mp4` + free `SMPLX_NEUTRAL.npz` from [smpl-x.is.tue.mpg.de](https://smpl-x.is.tue.mpg.de/) — no manual Drive paths needed).
+3. Click Play on **Step 3**: pick **1 Style Preset** (`Reels 3/4 Cobalt + Egg-Head + Smooth Follow`, `Full-Body Studio`, `Match Original Camera`, or `Classic Clay`) → auto-downloads your MP4 + prints the ready-to-paste Flow / HappyWan prompt. Switching presets reuses the cached `.npz` without re-running Stage 1.
 
 > Built-in T4 safeguards: `.npz` is saved to Google Drive *before* Blender starts (with a `RENDER_ONLY_NPZ` option), `STATIC_CAM=0` falls back cleanly if Colab's `pycolmap` mismatches, and Blender uses OptiX/CUDA GPU denoising (`FAST_T4=1`).
 
