@@ -50,9 +50,45 @@ USE_MOTION_BLUR = os.environ.get("USE_MOTION_BLUR", "0") in ("1", "true", "yes")
 # - MANNEQUIN_COLOR: clay (default) | cobalt (hero blue) | crimson (multi-char red) | white (studio white)
 # - FLOOR_MODE: grid (default) | cyclorama (seamless studio sweep, zero floor grid lines)
 # - FACELESS_EGG_HEAD: 0 (default) | 1 (Taubin volume-preserving smooth faceless egg head for zero ID drift)
+# - BODYKUN_JOINTS: 0 (default) | 1 (Body-kun matte dark articulation spheres & waist ring for crisp limb depth/twist cues)
 MANNEQUIN_COLOR = os.environ.get("MANNEQUIN_COLOR", "clay").strip().lower()
 FLOOR_MODE = os.environ.get("FLOOR_MODE", "grid").strip().lower()
 FACELESS_EGG_HEAD = os.environ.get("FACELESS_EGG_HEAD", "0").strip().lower() in ("1", "true", "yes")
+BODYKUN_JOINTS = os.environ.get("BODYKUN_JOINTS", "0").strip().lower() in ("1", "true", "yes")
+
+DEFAULT_BODYKUN_JOINT_NAMES = (
+    "shoulder_L",
+    "shoulder_R",
+    "elbow_L",
+    "elbow_R",
+    "wrist_L",
+    "wrist_R",
+    "hip_L",
+    "hip_R",
+    "knee_L",
+    "knee_R",
+    "ankle_L",
+    "ankle_R",
+    "waist",
+)
+
+# Relative radius multiplier against estimated local limb/joint surface distance so joints sit cleanly
+# at Body-kun mannequin seams (neither buried invisibly inside nor bulging like cartoon bubbles).
+BODYKUN_JOINT_STYLE = {
+    "shoulder_L": ("sphere", 0.044, 0.94),
+    "shoulder_R": ("sphere", 0.044, 0.94),
+    "elbow_L": ("sphere", 0.032, 1.04),
+    "elbow_R": ("sphere", 0.032, 1.04),
+    "wrist_L": ("sphere", 0.021, 1.05),
+    "wrist_R": ("sphere", 0.021, 1.05),
+    "hip_L": ("sphere", 0.056, 0.90),
+    "hip_R": ("sphere", 0.056, 0.90),
+    "knee_L": ("sphere", 0.041, 1.03),
+    "knee_R": ("sphere", 0.041, 1.03),
+    "ankle_L": ("sphere", 0.028, 1.04),
+    "ankle_R": ("sphere", 0.028, 1.04),
+    "waist": ("ring", 0.115, 1.015),
+}
 
 MANNEQUIN_PALETTE = {
     "clay": (0.72, 0.73, 0.75, 1.0),
@@ -492,6 +528,137 @@ def smooth_head_to_faceless_egg(
     return out
 
 
+def compute_bodykun_joint_radii(
+    verts: np.ndarray,
+    bodykun_joints: np.ndarray,
+    joint_names=None,
+) -> dict:
+    """Estimate per-joint Body-kun articulation sphere/ring radii from the mesh surface.
+
+    Measures median local radial distance around each joint across sampled frames so the
+    joint spheres sit cleanly flush with the mannequin's silhouette (zero arbitrary
+    scale mismatch across tall/slim/athletic phenotypes).
+    """
+    v_arr = np.asarray(verts, dtype=np.float32)
+    j_arr = np.asarray(bodykun_joints, dtype=np.float32)
+    if v_arr.ndim != 3 or j_arr.ndim != 3 or v_arr.shape[0] != j_arr.shape[0]:
+        raise ValueError(f"Expected verts (T,V,3) and bodykun_joints (T,J,3), got {v_arr.shape} vs {j_arr.shape}")
+    T, J, _ = j_arr.shape
+    names = list(joint_names) if joint_names is not None else list(DEFAULT_BODYKUN_JOINT_NAMES[:J])
+    sample_idx = np.linspace(0, max(T - 1, 0), min(T, 9), dtype=np.int32)
+
+    specs = {}
+    for ji, name in enumerate(names[:J]):
+        kind, base_r, mult = BODYKUN_JOINT_STYLE.get(str(name), ("sphere", 0.032, 1.02))
+        local_r_samples = []
+        for f in sample_idx:
+            c = j_arr[f, ji]
+            d = np.linalg.norm(v_arr[f] - c[None, :], axis=-1)
+            if kind == "ring":
+                # Waist ring: vertices within +/-2.5cm vertically of waist joint
+                dz = np.abs(v_arr[f, :, 2] - c[2])
+                band = v_arr[f, dz < 0.025]
+                if band.shape[0] >= 16:
+                    r_xy = np.linalg.norm(band[:, :2] - c[None, :2], axis=-1)
+                    # Exclude arms hanging near waist by taking inner 60th percentile within 18cm
+                    core = r_xy[r_xy < 0.18]
+                    if core.size >= 12:
+                        local_r_samples.append(float(np.percentile(core, 75)))
+            else:
+                # Local limb radius near joint = 20th percentile of nearest 36 surface vertices
+                k_near = min(36, d.size)
+                nearest = np.partition(d, k_near - 1)[:k_near]
+                local_r_samples.append(float(np.percentile(nearest, 35)))
+
+        if local_r_samples:
+            r_est = float(np.median(local_r_samples)) * mult
+            # Clamp within +/-35% of anatomical base radius to prevent outliers
+            r_final = float(np.clip(r_est, base_r * 0.65, base_r * 1.35))
+        else:
+            r_final = float(base_r)
+        specs[str(name)] = {
+            "index": int(ji),
+            "kind": kind,
+            "radius": r_final,
+        }
+    return specs
+
+
+def make_bodykun_joint_mat(color_name: str = None):
+    """Dark contrasting matte articulation material for Body-kun joints & waist seam."""
+    key = (MANNEQUIN_COLOR if color_name is None else color_name).strip().lower()
+    if key in ("cobalt", "blue"):
+        rgba = (0.045, 0.085, 0.20, 1.0)
+    elif key in ("crimson", "red"):
+        rgba = (0.20, 0.045, 0.055, 1.0)
+    else:
+        rgba = (0.14, 0.15, 0.17, 1.0)
+    mat = bpy.data.materials.new("BodykunJointMatV4")
+    mat.use_nodes = True
+    bsdf = mat.node_tree.nodes.get("Principled BSDF")
+    bsdf.inputs["Base Color"].default_value = rgba
+    bsdf.inputs["Roughness"].default_value = 0.58
+    bsdf.inputs["Metallic"].default_value = 0.08
+    if "Specular IOR Level" in bsdf.inputs:
+        bsdf.inputs["Specular IOR Level"].default_value = 0.35
+    return mat
+
+
+def build_bodykun_joint_objects(
+    verts: np.ndarray,
+    bodykun_joints: np.ndarray,
+    joint_names=None,
+    color_name: str = None,
+):
+    """Create Blender sphere/ring meshes for Body-kun articulation seams."""
+    specs = compute_bodykun_joint_radii(verts, bodykun_joints, joint_names=joint_names)
+    mat = make_bodykun_joint_mat(color_name=color_name)
+    objs = {}
+    for name, cfg in specs.items():
+        ji = cfg["index"]
+        r = cfg["radius"]
+        loc0 = tuple(float(x) for x in bodykun_joints[0, ji])
+        if cfg["kind"] == "ring":
+            bpy.ops.mesh.primitive_torus_add(
+                major_segments=32,
+                minor_segments=12,
+                major_radius=r,
+                minor_radius=0.0085,
+                location=loc0,
+            )
+            jobj = bpy.context.active_object
+            jobj.name = f"BodykunJoint_{name}"
+        else:
+            bpy.ops.mesh.primitive_uv_sphere_add(
+                segments=20,
+                ring_count=12,
+                radius=r,
+                location=loc0,
+            )
+            jobj = bpy.context.active_object
+            jobj.name = f"BodykunJoint_{name}"
+        jobj.data.polygons.foreach_set("use_smooth", [True] * len(jobj.data.polygons))
+        jobj.data.materials.append(mat)
+        objs[name] = (jobj, ji, cfg["kind"])
+    return objs, specs
+
+
+def update_bodykun_joint_objects(joint_objs: dict, bodykun_joints_frame: np.ndarray):
+    """Update Body-kun joint object locations (and waist tilt) for frame f."""
+    j_f = np.asarray(bodykun_joints_frame, dtype=np.float32)
+    idx_by_name = {name: ji for name, (_, ji, _) in joint_objs.items()}
+    for name, (jobj, ji, kind) in joint_objs.items():
+        jobj.location = Vector(j_f[ji].tolist())
+        if kind == "ring" and "shoulder_L" in idx_by_name and "shoulder_R" in idx_by_name and "hip_L" in idx_by_name and "hip_R" in idx_by_name:
+            sh_mid = 0.5 * (j_f[idx_by_name["shoulder_L"]] + j_f[idx_by_name["shoulder_R"]])
+            hip_mid = 0.5 * (j_f[idx_by_name["hip_L"]] + j_f[idx_by_name["hip_R"]])
+            up = sh_mid - hip_mid
+            n_up = float(np.linalg.norm(up))
+            if n_up > 1e-4:
+                up_v = Vector((up / n_up).tolist())
+                jobj.rotation_euler = Vector((0.0, 0.0, 1.0)).rotation_difference(up_v).to_euler()
+
+
 def configure_gpu(scene):
     prefs = bpy.context.preferences.addons["cycles"].preferences
     req_backend = os.environ.get("CYCLES_BACKEND", "CUDA").strip().upper()
@@ -732,6 +899,10 @@ def main():
     cam_rot_anim = data["cam_rot_anim"].astype(np.float32) if "cam_rot_anim" in data else None
     cam_intr = data["cam_intrinsics"].astype(np.float32) if "cam_intrinsics" in data else None
     head_vertices = data["head_vertices"].astype(np.int32) if "head_vertices" in data else None
+    bodykun_joints = data["bodykun_joints"].astype(np.float32) if "bodykun_joints" in data else None
+    bodykun_joint_names = (
+        [str(x) for x in data["bodykun_joint_names"].tolist()] if "bodykun_joint_names" in data else None
+    )
     T, V, _ = verts.shape
     if FACELESS_EGG_HEAD:
         t_egg = time.time()
@@ -739,7 +910,8 @@ def main():
         print(f"[BlenderV4] Applied FACELESS_EGG_HEAD topology-locked smoothing in {time.time() - t_egg:.2f}s", flush=True)
     print(
         f"[BlenderV4] Loaded {SMPL_NPZ}: T={T} verts={V} faces={len(faces)} {RES_W}x{RES_H}@{FPS}fps "
-        f"mode={CAM_MODE} color={MANNEQUIN_COLOR} floor={FLOOR_MODE} egg_head={int(FACELESS_EGG_HEAD)}",
+        f"mode={CAM_MODE} color={MANNEQUIN_COLOR} floor={FLOOR_MODE} egg_head={int(FACELESS_EGG_HEAD)} "
+        f"bodykun={int(BODYKUN_JOINTS and bodykun_joints is not None)}",
         flush=True,
     )
 
@@ -791,6 +963,22 @@ def main():
         sub = obj.modifiers.new(name="Subsurf", type="SUBSURF")
         sub.levels = SUBSURF_LEVELS
         sub.render_levels = SUBSURF_LEVELS
+
+    bodykun_objs = None
+    if BODYKUN_JOINTS:
+        if bodykun_joints is not None and bodykun_joints.shape[0] == T:
+            bodykun_objs, bk_specs = build_bodykun_joint_objects(
+                verts=verts,
+                bodykun_joints=bodykun_joints,
+                joint_names=bodykun_joint_names,
+            )
+            bk_summary = ", ".join(f"{k}={v['radius'] * 100:.1f}cm" for k, v in bk_specs.items())
+            print(
+                f"[BlenderV4] Enabled BODYKUN_JOINTS ({len(bodykun_objs)} joints: {bk_summary})",
+                flush=True,
+            )
+        else:
+            print("[BlenderV4] WARNING: BODYKUN_JOINTS=1 requested but NPZ lacks 'bodykun_joints'; skipping", flush=True)
 
     cam_data = bpy.data.cameras.new("StudioCam")
     cam_obj = bpy.data.objects.new("StudioCam", cam_data)
@@ -845,6 +1033,8 @@ def main():
             continue
         mesh.vertices.foreach_set("co", verts[f].ravel().tolist())
         mesh.update()
+        if bodykun_objs is not None:
+            update_bodykun_joint_objects(bodykun_objs, bodykun_joints[f])
         if use_anim_cam:
             cam_obj.location = Vector(cam_loc_anim[f].tolist())
             rot_m = Matrix(cam_rot_anim[f].tolist())

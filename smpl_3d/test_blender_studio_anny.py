@@ -5,7 +5,10 @@ import numpy as np
 import pytest
 
 from smpl_3d.blender_studio_anny import (
+    BODYKUN_JOINT_STYLE,
+    DEFAULT_BODYKUN_JOINT_NAMES,
     MANNEQUIN_PALETTE,
+    compute_bodykun_joint_radii,
     compute_studio_cam_trajectory,
     normalize_follow_mode,
     resolve_mannequin_rgb,
@@ -194,4 +197,27 @@ def test_studio_cam_pan_and_three_quarter_and_single_frame():
     # Single-frame edge case must not crash
     locs_1, tgts_1, _, _ = compute_studio_cam_trajectory(root_traj[:1], follow_mode="smooth")
     assert locs_1.shape == (1, 3) and np.isfinite(locs_1).all() and np.isfinite(tgts_1).all()
+
+
+def test_compute_bodykun_joint_radii_clamps_to_anatomical_bounds():
+    T = 12
+    theta = np.linspace(0, 2 * np.pi, 48, endpoint=False)
+    z_vals = np.linspace(0.0, 1.7, 20)
+    pts = []
+    for z in z_vals:
+        r = 0.12 if 0.8 <= z <= 1.3 else 0.05
+        for th in theta:
+            pts.append([r * np.cos(th), r * np.sin(th), z])
+    verts = np.tile(np.asarray(pts, dtype=np.float32)[None, :, :], (T, 1, 1))
+
+    joints = np.zeros((T, len(DEFAULT_BODYKUN_JOINT_NAMES), 3), dtype=np.float32)
+    joints[:, -1, :] = [0.0, 0.0, 1.05]  # waist inside 12cm torso band
+    joints[:, 2, :] = [0.25, 0.0, 1.10]  # elbow_L
+    specs = compute_bodykun_joint_radii(verts, joints, joint_names=DEFAULT_BODYKUN_JOINT_NAMES)
+    assert len(specs) == len(DEFAULT_BODYKUN_JOINT_NAMES)
+    for name, cfg in specs.items():
+        kind, base_r, _ = BODYKUN_JOINT_STYLE[name]
+        assert cfg["kind"] == kind
+        assert base_r * 0.65 - 1e-6 <= cfg["radius"] <= base_r * 1.35 + 1e-6
+    assert 0.11 <= specs["waist"]["radius"] <= 0.135
 

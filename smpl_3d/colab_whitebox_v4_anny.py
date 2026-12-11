@@ -1029,15 +1029,66 @@ def main() -> None:
     obs_tip_xy = kpts_2d_t[:, TIP_COCO, :]
     obs_tip_w_eff = kpts_w_t[:, TIP_COCO] * (1.0 - 0.55 * g_inter_t[:, None])
 
-    B_L_IDX = [20, 25, 28, 34, 31, 26, 29, 35, 32, 37, 38]
-    B_R_IDX = [21, 40, 43, 49, 46, 41, 44, 50, 47, 52, 53]
-    R_HAND_SPH = torch.tensor(
-        [0.015, 0.014, 0.014, 0.013, 0.012, 0.012, 0.012, 0.011, 0.011, 0.013, 0.011], device=device, dtype=dtype
+    # Full-body + forearm/elbow anti-penetration SDF colliders (zero blind spots on waist/hips/thighs/forearms)
+    B_L_IDX = [18, 20, 25, 28, 34, 31, 26, 29, 35, 32, 37, 38]
+    B_R_IDX = [19, 21, 40, 43, 49, 46, 41, 44, 50, 47, 52, 53]
+    # Note: 3 interpolated points along each forearm (t=0.25, 0.50, 0.75 from elbow->wrist) and 1 mid-upper-arm (t=0.65)
+    # are appended below so forearms/elbows cannot slice through chest/waist/hips.
+    R_ARM_HAND_ONE = torch.tensor(
+        [
+            0.036,  # elbow
+            0.022,  # wrist
+            0.015, 0.015, 0.014, 0.013, 0.013, 0.013, 0.012, 0.012, 0.014, 0.012,  # fingers
+            0.033, 0.029, 0.025,  # forearm samples (25%, 50%, 75%)
+            0.038,  # distal upper-arm (65% shoulder->elbow)
+        ],
+        device=device,
+        dtype=dtype,
     )
-    R_PAIR_HH = R_HAND_SPH[:, None] + R_HAND_SPH[None, :]
-    B_BODY_IDX = [6, 9, 12, 15]
-    R_BODY_SPH = torch.tensor([0.105, 0.115, 0.065, 0.095], device=device, dtype=dtype)
-    R_PAIR_HB = torch.cat([R_HAND_SPH, R_HAND_SPH], dim=0)[:, None] + R_BODY_SPH[None, :]
+    # Pairwise hand-vs-hand uses wrist+fingers only (indices 1..12) so elbows don't repel each other during close folds
+    R_HAND_ONLY = R_ARM_HAND_ONE[1:12]
+    R_PAIR_HH = R_HAND_ONLY[:, None] + R_HAND_ONLY[None, :]
+
+    # Torso + pelvis + thigh capsule-equivalent sphere chain (in SMPL-X 55-joint space)
+    # Centerline: pelvis(0), spine1(3), spine2(6), spine3(9), neck(12), head(15)
+    # Plus lateral chest/hip/thigh segments built dynamically from joints each step:
+    #   [pelvis, spine1, spine2, spine3, neck, head,
+    #    mid_pelvis_s1, mid_s1_s2, mid_s2_s3,
+    #    chest_L, chest_R, hip_L, hip_R, thigh_L_hi, thigh_R_hi, thigh_L_mid, thigh_R_mid]
+    R_BODY_CAPS = torch.tensor(
+        [
+            0.118,  # pelvis (0)
+            0.115,  # spine1 (3)
+            0.122,  # spine2 (6)
+            0.128,  # spine3 (9)
+            0.068,  # neck (12)
+            0.098,  # head (15)
+            0.116,  # mid(pelvis, spine1)
+            0.118,  # mid(spine1, spine2)
+            0.125,  # mid(spine2, spine3)
+            0.092,  # chest_L (between spine3 & L_collar/shoulder)
+            0.092,  # chest_R
+            0.095,  # hip_L (1)
+            0.095,  # hip_R (2)
+            0.088,  # thigh_L_hi (0.25 hip->knee)
+            0.088,  # thigh_R_hi
+            0.076,  # thigh_L_mid (0.55 hip->knee)
+            0.076,  # thigh_R_mid
+        ],
+        device=device,
+        dtype=dtype,
+    )
+    R_ARM_BOTH = torch.cat([R_ARM_HAND_ONE, R_ARM_HAND_ONE], dim=0)
+    R_PAIR_HB = R_ARM_BOTH[:, None] + R_BODY_CAPS[None, :]
+    # Mask out anatomically adjacent shoulder/upper-arm vs same-side upper chest/neck pairs to avoid false repulsion
+    n_arm_1 = R_ARM_HAND_ONE.shape[0]
+    hb_pair_mask = torch.ones((2 * n_arm_1, R_BODY_CAPS.shape[0]), device=device, dtype=dtype)
+    # Distal upper-arm (index 15 in each arm) should not be pushed by neck(4)/head(5)/same-side chest(9/10)
+    hb_pair_mask[15, [4, 5, 9]] = 0.0
+    hb_pair_mask[n_arm_1 + 15, [4, 5, 10]] = 0.0
+    # Same-side elbow (index 0) relaxed against same-side upper chest only slightly (0.5) so arm-down poses rest naturally
+    hb_pair_mask[0, 9] = 0.45
+    hb_pair_mask[n_arm_1 + 0, 10] = 0.45
 
     # Joint-split anti-teleport wall: tight on torso/legs (kills depth flips), generous on elbows/wrists (preserves pops/punches)
     om_thresh_22 = torch.full((1, 22), 0.38 * s_fps, device=device, dtype=dtype)
@@ -1133,14 +1184,64 @@ def main() -> None:
         zR_d2 = z_R_var[2:] - 2.0 * z_R_var[1:-1] + z_R_var[:-2]
         loss_hand_pca_sm = charbonnier_norm(zL_d2, 0.05 * s_fps2).mean() + charbonnier_norm(zR_d2, 0.05 * s_fps2).mean()
 
-        c_L = J55[:, B_L_IDX, :]
-        c_R = J55[:, B_R_IDX, :]
-        dist_hh = torch.linalg.norm(c_L[:, :, None, :] - c_R[:, None, :, :], dim=-1)
-        pen_hh = F.relu(R_PAIR_HH[None, :, :] - dist_hh) ** 2
+        c_L_j = J55[:, B_L_IDX, :]
+        c_R_j = J55[:, B_R_IDX, :]
+        fa_L_pts = torch.stack(
+            [
+                0.75 * J55[:, 18] + 0.25 * J55[:, 20],
+                0.50 * J55[:, 18] + 0.50 * J55[:, 20],
+                0.25 * J55[:, 18] + 0.75 * J55[:, 20],
+                0.35 * J55[:, 16] + 0.65 * J55[:, 18],
+            ],
+            dim=1,
+        )
+        fa_R_pts = torch.stack(
+            [
+                0.75 * J55[:, 19] + 0.25 * J55[:, 21],
+                0.50 * J55[:, 19] + 0.50 * J55[:, 21],
+                0.25 * J55[:, 19] + 0.75 * J55[:, 21],
+                0.35 * J55[:, 17] + 0.65 * J55[:, 19],
+            ],
+            dim=1,
+        )
+        c_L = torch.cat([c_L_j, fa_L_pts], dim=1)
+        c_R = torch.cat([c_R_j, fa_R_pts], dim=1)
+
+        # Hand-vs-hand collision (wrist + fingers: indices 1..12)
+        c_L_hand = c_L_j[:, 1:12, :]
+        c_R_hand = c_R_j[:, 1:12, :]
+        dist_hh = torch.linalg.norm(c_L_hand[:, :, None, :] - c_R_hand[:, None, :, :], dim=-1)
+        d_pen_hh = F.relu(R_PAIR_HH[None, :, :] - dist_hh)
+        pen_hh = d_pen_hh**2 + 0.03 * d_pen_hh
+
+        # Full arm+hand vs torso/pelvis/chest/hip/thigh multi-sphere capsule chain
         c_H = torch.cat([c_L, c_R], dim=1)
-        c_B = J55[:, B_BODY_IDX, :]
+        c_B = torch.stack(
+            [
+                J55[:, 0],
+                J55[:, 3],
+                J55[:, 6],
+                J55[:, 9],
+                J55[:, 12],
+                J55[:, 15],
+                0.5 * (J55[:, 0] + J55[:, 3]),
+                0.5 * (J55[:, 3] + J55[:, 6]),
+                0.5 * (J55[:, 6] + J55[:, 9]),
+                0.55 * J55[:, 9] + 0.45 * J55[:, 16],
+                0.55 * J55[:, 9] + 0.45 * J55[:, 17],
+                J55[:, 1],
+                J55[:, 2],
+                0.75 * J55[:, 1] + 0.25 * J55[:, 4],
+                0.75 * J55[:, 2] + 0.25 * J55[:, 5],
+                0.45 * J55[:, 1] + 0.55 * J55[:, 4],
+                0.45 * J55[:, 2] + 0.55 * J55[:, 5],
+            ],
+            dim=1,
+        )
         dist_hb = torch.linalg.norm(c_H[:, :, None, :] - c_B[:, None, :, :], dim=-1)
-        pen_hb = F.relu(R_PAIR_HB[None, :, :] - dist_hb) ** 2
+        # Linear + quadratic barrier gives crisp push-out even at 1-4cm shallow penetration
+        d_pen_hb = F.relu(R_PAIR_HB[None, :, :] - dist_hb)
+        pen_hb = hb_pair_mask[None, :, :] * (d_pen_hb**2 + 0.035 * d_pen_hb)
         loss_sdf = pen_hh.sum(dim=(1, 2)).mean() + pen_hb.sum(dim=(1, 2)).mean()
 
         R_all_22 = torch.cat([Rg_w[:, None, :, :], Rb_21], dim=1)
@@ -1183,7 +1284,7 @@ def main() -> None:
             + 150.0 * loss_skate
             + 90.0 * loss_touch
             + 6.0 * loss_palm
-            + 220.0 * loss_sdf
+            + 420.0 * loss_sdf
             + 0.18 * loss_rot_pop
             + 12.0 * loss_rot_hinge
             + 12.0 * loss_j_pop
@@ -1434,6 +1535,73 @@ def main() -> None:
     def softmin_t(z: torch.Tensor, tau: float = 0.005) -> torch.Tensor:
         return -tau * torch.logsumexp(-z / tau, dim=-1)
 
+    # Stage 4 ANNY-native torso/thigh capsule anti-penetration using ANNY bone_poses
+    # (prevents arm/hand re-penetration when retargeting to idol_slim or other phenotypes).
+    bone_idx_map = {lbl: idx for idx, lbl in enumerate(bone_labels)}
+
+    def _find_bone(*candidates: str) -> Optional[int]:
+        for c in candidates:
+            if c in bone_idx_map:
+                return bone_idx_map[c]
+        return None
+
+    s4_b_l_elb = _find_bone("lowerarm01.L")
+    s4_b_l_wri = _find_bone("wrist.L", "lowerarm02.L")
+    s4_b_r_elb = _find_bone("lowerarm01.R")
+    s4_b_r_wri = _find_bone("wrist.R", "lowerarm02.R")
+    s4_b_l_sh = _find_bone("upperarm01.L", "shoulder01.L")
+    s4_b_r_sh = _find_bone("upperarm01.R", "shoulder01.R")
+    s4_b_sp1 = _find_bone("spine01")
+    s4_b_sp2 = _find_bone("spine02")
+    s4_b_sp3 = _find_bone("spine03")
+    s4_b_sp4 = _find_bone("spine04")
+    s4_b_sp5 = _find_bone("spine05")
+    s4_b_pel_l = _find_bone("pelvis.L", "upperleg01.L")
+    s4_b_pel_r = _find_bone("pelvis.R", "upperleg01.R")
+    s4_b_kn_l = _find_bone("lowerleg01.L", "upperleg02.L")
+    s4_b_kn_r = _find_bone("lowerleg01.R", "upperleg02.R")
+    s4_b_l_mid = _find_bone("finger3-1.L", "finger2-1.L")
+    s4_b_r_mid = _find_bone("finger3-1.R", "finger2-1.R")
+
+    use_s4_sdf = all(
+        b is not None
+        for b in (
+            s4_b_l_elb,
+            s4_b_l_wri,
+            s4_b_r_elb,
+            s4_b_r_wri,
+            s4_b_l_sh,
+            s4_b_r_sh,
+            s4_b_sp1,
+            s4_b_sp2,
+            s4_b_sp3,
+            s4_b_sp5,
+            s4_b_pel_l,
+            s4_b_pel_r,
+            s4_b_kn_l,
+            s4_b_kn_r,
+        )
+    )
+    if use_s4_sdf:
+        s4_r_arm = torch.tensor(
+            [0.032, 0.028, 0.025, 0.022, 0.020, 0.018],  # elb, fa25, fa50, fa75, wri, palm
+            device=device,
+            dtype=dtype,
+        )
+        s4_r_arm_both = torch.cat([s4_r_arm, s4_r_arm], dim=0)
+        # Scale body radii mildly by s_h so tall/short presets keep proportional clearance
+        s4_r_body = torch.tensor(
+            [0.112, 0.118, 0.114, 0.108, 0.088, 0.088, 0.086, 0.086, 0.074, 0.074],
+            device=device,
+            dtype=dtype,
+        ) * float(np.clip(s_h, 0.85, 1.15))
+        s4_r_pair = s4_r_arm_both[:, None] + s4_r_body[None, :]
+        s4_pair_mask = torch.ones_like(s4_r_pair)
+        # Relax elbow vs same-side upper chest slightly
+        s4_pair_mask[0, 4] = 0.45
+        s4_pair_mask[6, 5] = 0.45
+        print("[ANNY-S4] Enabled ANNY-native forearm+hand vs torso/hip/thigh anti-penetration barrier", flush=True)
+
     t_jopt = time.time()
     for step in range(N_STEPS_S4):
         anny_opt.zero_grad(set_to_none=True)
@@ -1475,12 +1643,61 @@ def main() -> None:
         loss_a_rt = charb_t(rt_d2, eps=0.003 * s_fps2).mean()
         loss_null_reg = (aux_mask_t[None, :, None, None] * ((R_est - eye_est) ** 2)).mean()
 
+        if use_s4_sdf and "bone_poses" in out:
+            bp_w = anny_to_w_t(out["bone_poses"][:, :, :3, 3])
+            p_le, p_lw = bp_w[:, s4_b_l_elb], bp_w[:, s4_b_l_wri]
+            p_re, p_rw = bp_w[:, s4_b_r_elb], bp_w[:, s4_b_r_wri]
+            p_lp = bp_w[:, s4_b_l_mid] if s4_b_l_mid is not None else (p_lw + 0.30 * (p_lw - p_le))
+            p_rp = bp_w[:, s4_b_r_mid] if s4_b_r_mid is not None else (p_rw + 0.30 * (p_rw - p_re))
+            s4_c_arm = torch.stack(
+                [
+                    p_le,
+                    0.75 * p_le + 0.25 * p_lw,
+                    0.50 * p_le + 0.50 * p_lw,
+                    0.25 * p_le + 0.75 * p_lw,
+                    p_lw,
+                    p_lp,
+                    p_re,
+                    0.75 * p_re + 0.25 * p_rw,
+                    0.50 * p_re + 0.50 * p_rw,
+                    0.25 * p_re + 0.75 * p_rw,
+                    p_rw,
+                    p_rp,
+                ],
+                dim=1,
+            )
+            p_s1, p_s2, p_s3, p_s5 = bp_w[:, s4_b_sp1], bp_w[:, s4_b_sp2], bp_w[:, s4_b_sp3], bp_w[:, s4_b_sp5]
+            p_s4 = bp_w[:, s4_b_sp4] if s4_b_sp4 is not None else 0.5 * (p_s3 + p_s5)
+            p_pl, p_pr = bp_w[:, s4_b_pel_l], bp_w[:, s4_b_pel_r]
+            p_kl, p_kr = bp_w[:, s4_b_kn_l], bp_w[:, s4_b_kn_r]
+            s4_c_body = torch.stack(
+                [
+                    p_s1,
+                    p_s2,
+                    p_s3,
+                    0.5 * (p_s4 + p_s5),
+                    0.55 * p_s2 + 0.45 * bp_w[:, s4_b_l_sh],
+                    0.55 * p_s2 + 0.45 * bp_w[:, s4_b_r_sh],
+                    p_pl,
+                    p_pr,
+                    0.65 * p_pl + 0.35 * p_kl,
+                    0.65 * p_pr + 0.35 * p_kr,
+                ],
+                dim=1,
+            )
+            s4_dist = torch.linalg.norm(s4_c_arm[:, :, None, :] - s4_c_body[:, None, :, :], dim=-1)
+            s4_dpen = F.relu(s4_r_pair[None, :, :] - s4_dist)
+            loss_a_sdf = (s4_pair_mask[None, :, :] * (s4_dpen**2 + 0.025 * s4_dpen)).sum(dim=(1, 2)).mean()
+        else:
+            loss_a_sdf = torch.zeros((), device=device, dtype=dtype)
+
         loss = (
             1.0 * loss_v
             + 250.0 * loss_a_pen
             + 80.0 * loss_a_contact
             + 100.0 * loss_a_stance
             + 90.0 * loss_a_skate
+            + 18.0 * loss_a_sdf
             + 0.012 * loss_a_rot
             + 0.8 * loss_a_rot_hinge
             + 0.30 * loss_a_surf
@@ -1517,6 +1734,30 @@ def main() -> None:
     ).to(device=device, dtype=dtype)
 
     out_verts = []
+    out_bodykun_joints = []
+    native_bone_map = {lbl: idx for idx, lbl in enumerate(anny_native.bone_labels)}
+    # 13 semantic Body-kun articulation joints in strict Apache-2.0 ANNY native rig space:
+    #   [L_shoulder, R_shoulder, L_elbow, R_elbow, L_wrist, R_wrist,
+    #    L_hip, R_hip, L_knee, R_knee, L_ankle, R_ankle, waist]
+    BODYKUN_BONE_SPEC = [
+        ("shoulder_L", ("upperarm01.L", "shoulder01.L")),
+        ("shoulder_R", ("upperarm01.R", "shoulder01.R")),
+        ("elbow_L", ("lowerarm01.L",)),
+        ("elbow_R", ("lowerarm01.R",)),
+        ("wrist_L", ("wrist.L", "lowerarm02.L")),
+        ("wrist_R", ("wrist.R", "lowerarm02.R")),
+        ("hip_L", ("upperleg01.L", "pelvis.L")),
+        ("hip_R", ("upperleg01.R", "pelvis.R")),
+        ("knee_L", ("lowerleg01.L", "upperleg02.L")),
+        ("knee_R", ("lowerleg01.R", "upperleg02.R")),
+        ("ankle_L", ("foot.L", "lowerleg02.L")),
+        ("ankle_R", ("foot.R", "lowerleg02.R")),
+        ("waist", ("spine03", "spine04")),
+    ]
+    bodykun_bone_ids = [
+        next((native_bone_map[c] for c in cands if c in native_bone_map), -1) for _, cands in BODYKUN_BONE_SPEC
+    ]
+    can_export_bodykun = all(bid >= 0 for bid in bodykun_bone_ids)
     with torch.no_grad():
         for start in range(0, T, chunk):
             end = min(start + chunk, T)
@@ -1529,12 +1770,22 @@ def main() -> None:
                 pose_parameterization="local-bone",
             )
             out_verts.append(out["vertices"].detach().cpu().numpy())
+            if can_export_bodykun and "bone_poses" in out:
+                bp_sel = out["bone_poses"][:, bodykun_bone_ids, :3, 3].detach().cpu().numpy()
+                out_bodykun_joints.append(bp_sel)
 
     anny_verts = anny_to_w_np(np.concatenate(out_verts, axis=0).astype(np.float32))
+    bodykun_joints_w = (
+        anny_to_w_np(np.concatenate(out_bodykun_joints, axis=0).astype(np.float32))
+        if (can_export_bodykun and out_bodykun_joints)
+        else None
+    )
     native_min_z_per_f = anny_verts[:, :, 2].min(axis=1)
     native_floor_off = float(np.percentile(native_min_z_per_f, 10.0))
     anny_verts[:, :, 2] -= native_floor_off
     joints_w_scaled[:, :, 2] -= native_floor_off
+    if bodykun_joints_w is not None:
+        bodykun_joints_w[:, :, 2] -= native_floor_off
 
     dip = np.minimum(0.0, anny_verts[:, :, 2].min(axis=1))
     lift_applied = np.zeros((T,), dtype=np.float32)
@@ -1542,6 +1793,8 @@ def main() -> None:
         lift_applied = (-dip).astype(np.float32)
         anny_verts[:, :, 2] += lift_applied[:, None]
         joints_w_scaled[:, :, 2] += lift_applied[:, None]
+        if bodykun_joints_w is not None:
+            bodykun_joints_w[:, :, 2] += lift_applied[:, None]
 
     total_native_z = (native_floor_off - lift_applied).astype(np.float32)
     z_vec_native = np.stack([np.zeros(T, dtype=np.float32), np.zeros(T, dtype=np.float32), total_native_z], axis=-1)
@@ -1664,6 +1917,9 @@ def main() -> None:
     }
     if head_vertices_np is not None and head_vertices_np.size >= 24:
         export_payload["head_vertices"] = head_vertices_np
+    if bodykun_joints_w is not None:
+        export_payload["bodykun_joints"] = bodykun_joints_w.astype(np.float32)
+        export_payload["bodykun_joint_names"] = np.array([name for name, _ in BODYKUN_BONE_SPEC])
     validate_apache2_anny_export_payload(export_payload)
     os.makedirs(os.path.dirname(os.path.abspath(args.output_npz)), exist_ok=True)
     np.savez_compressed(args.output_npz, **export_payload)
