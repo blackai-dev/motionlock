@@ -97,13 +97,13 @@ python3 -m chain.cli mcp-config
 ```
 
 - **內建 Agent Skills（`skills/`）**：[`motionlock-colab-whitebox`](skills/motionlock-colab-whitebox/SKILL.md) · [`director-prompt-core`](skills/director-prompt-core/SKILL.md)（含 [5 段式白模二創提示詞](skills/director-prompt-core/references/whitemodel-restyle-template.md)）· [`motionlock-chain`](skills/motionlock-chain/SKILL.md)（`>20s` 尾幀串接）· [`acestep-colab-bgm`](skills/acestep-colab-bgm/SKILL.md)（免費 Colab 配樂）。
-- **批次 CLI 腳本**：[`smpl_3d/scripts/run_colab_v4.sh`](smpl_3d/scripts/run_colab_v4.sh)（支援 `CAM_MODE`、`STUDIO_CAM_FOLLOW`、`MANNEQUIN_COLOR`、`FACELESS_EGG_HEAD`、`FLOOR_MODE`、`BODYKUN_JOINTS`）· 驗收工具：`python3 -m chain.cli compare` 與 `cuts`。
+- **批次 CLI 腳本**：[`smpl_3d/scripts/run_colab_v4.sh`](smpl_3d/scripts/run_colab_v4.sh)（支援 `CAM_MODE`、`STUDIO_CAM_FOLLOW`、`MANNEQUIN_COLOR` 含逗號多色指定如 `cobalt,crimson`、`FACELESS_EGG_HEAD`、`FLOOR_MODE`、`BODYKUN_JOINTS`、`MAX_PERSONS` 預設 `1`／設 `2..4` 啟用多人共用世界座標與自動對比色 `cobalt → crimson → emerald → amber`、`MIN_TRACK_RATIO`）· 驗收工具：`python3 -m chain.cli compare` 與 `cuts`。
 - **技術細節、數學規格與實驗工具**：[`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md) · [`docs/WHITEBOX_V4_MATH.md`](docs/WHITEBOX_V4_MATH.md) · [`PROMPTS.md`](PROMPTS.md)。
 
 ### 執行測試
 ```bash
 pip install pytest
-python3 -m pytest -v chain/ smpl_3d/test_motionlock_v03.py smpl_3d/test_anny_backend.py smpl_3d/test_whitebox_v4.py smpl_3d/test_blender_studio_anny.py tools/test_showcase_kit.py
+python3 -m pytest -v chain/ smpl_3d/test_motionlock_v03.py smpl_3d/test_anny_backend.py smpl_3d/test_whitebox_v4.py smpl_3d/test_blender_studio_anny.py smpl_3d/test_multi_person.py tools/test_showcase_kit.py
 ```
 
 </details>

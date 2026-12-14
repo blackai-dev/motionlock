@@ -47,7 +47,8 @@ STUDIO_CAM_SMOOTH_SEC = float(os.environ.get("STUDIO_CAM_SMOOTH_SEC", "0.6"))
 ONLY_FRAMES = os.environ.get("ONLY_FRAMES", "").strip()
 USE_MOTION_BLUR = os.environ.get("USE_MOTION_BLUR", "0") in ("1", "true", "yes")
 # Commercial Pro Mannequin Controls (100% opt-in; defaults keep v0.6 behavior unchanged):
-# - MANNEQUIN_COLOR: clay (default) | cobalt (hero blue) | crimson (multi-char red) | white (studio white)
+# - MANNEQUIN_COLOR: clay (default) | cobalt (hero blue) | crimson (multi-char red) | emerald | amber | white
+#   For multi-person .npz (N > 1), accepts "auto" or comma-separated list (e.g. "cobalt,crimson,emerald").
 # - FLOOR_MODE: grid (default) | cyclorama (seamless studio sweep, zero floor grid lines)
 # - FACELESS_EGG_HEAD: 0 (default) | 1 (Taubin volume-preserving smooth faceless egg head for zero ID drift)
 # - BODYKUN_JOINTS: 0 (default) | 1 (Body-kun matte dark articulation spheres & waist ring for crisp limb depth/twist cues)
@@ -55,6 +56,9 @@ MANNEQUIN_COLOR = os.environ.get("MANNEQUIN_COLOR", "clay").strip().lower()
 FLOOR_MODE = os.environ.get("FLOOR_MODE", "grid").strip().lower()
 FACELESS_EGG_HEAD = os.environ.get("FACELESS_EGG_HEAD", "0").strip().lower() in ("1", "true", "yes")
 BODYKUN_JOINTS = os.environ.get("BODYKUN_JOINTS", "0").strip().lower() in ("1", "true", "yes")
+HIDE_OUT_OF_RANGE_ACTORS = os.environ.get("HIDE_OUT_OF_RANGE_ACTORS", "1").strip().lower() in ("1", "true", "yes")
+MAX_OCCLUSION_BRIDGE_FRAMES = int(os.environ.get("MAX_OCCLUSION_BRIDGE_FRAMES", "10"))
+BOUNDARY_PAD_FRAMES = int(os.environ.get("BOUNDARY_PAD_FRAMES", "5"))
 
 DEFAULT_BODYKUN_JOINT_NAMES = (
     "shoulder_L",
@@ -93,11 +97,36 @@ BODYKUN_JOINT_STYLE = {
 MANNEQUIN_PALETTE = {
     "clay": (0.72, 0.73, 0.75, 1.0),
     "white": (0.84, 0.85, 0.87, 1.0),
-    "cobalt": (0.13, 0.29, 0.68, 1.0),
-    "blue": (0.13, 0.29, 0.68, 1.0),
-    "crimson": (0.68, 0.14, 0.16, 1.0),
-    "red": (0.68, 0.14, 0.16, 1.0),
+    "cobalt": (0.045, 0.145, 0.56, 1.0),
+    "blue": (0.045, 0.145, 0.56, 1.0),
+    "crimson": (0.56, 0.055, 0.075, 1.0),
+    "red": (0.56, 0.055, 0.075, 1.0),
+    "emerald": (0.045, 0.40, 0.20, 1.0),
+    "green": (0.045, 0.40, 0.20, 1.0),
+    "amber": (0.64, 0.36, 0.05, 1.0),
+    "gold": (0.64, 0.36, 0.05, 1.0),
 }
+
+DEFAULT_MULTI_ACTOR_COLORS = ("cobalt", "crimson", "emerald", "amber", "clay", "white")
+
+_COLOR_CANONICAL = {
+    "blue": "cobalt",
+    "red": "crimson",
+    "green": "emerald",
+    "gold": "amber",
+}
+
+
+def _is_rgb_triple(spec: str) -> bool:
+    parts = [p.strip() for p in (spec or "").split(",")]
+    if len(parts) != 3:
+        return False
+    try:
+        for p in parts:
+            float(p)
+        return True
+    except ValueError:
+        return False
 
 
 def resolve_mannequin_rgb(color_name: str = "clay"):
@@ -113,6 +142,162 @@ def resolve_mannequin_rgb(color_name: str = "clay"):
         except ValueError:
             pass
     return MANNEQUIN_PALETTE["clay"]
+
+
+def resolve_actor_color_names(color_spec: str, n_actors: int) -> list:
+    """Resolve per-actor color names for 1..N actors.
+
+    - Single actor (n_actors <= 1): preserves legacy single-color behavior ('auto' -> 'clay').
+    - Multi-actor (n_actors > 1):
+      - Comma-separated preset list (e.g. 'cobalt,crimson,emerald'): uses given names and fills
+        any remaining actors with unused contrasting defaults.
+      - Neutral/default ('', 'auto', 'clay', 'white'): assigns contrasting DEFAULT_MULTI_ACTOR_COLORS.
+      - Single tinted color or 'r,g,b' triple: uses it for actor 0 and contrasting defaults for 1..N-1.
+    """
+    n = max(1, int(n_actors))
+    spec = (color_spec or "").strip().lower()
+    if n == 1:
+        return ["clay" if spec in ("", "auto") else spec]
+
+    if "," in spec and not _is_rgb_triple(spec):
+        chosen = [p.strip() for p in spec.split(",") if p.strip()]
+        if not chosen:
+            chosen = []
+    elif spec in ("", "auto", "clay", "white"):
+        chosen = []
+    else:
+        chosen = [spec]
+
+    result = list(chosen[:n])
+    used_canon = {_COLOR_CANONICAL.get(c, c) for c in result}
+    idx = 0
+    while len(result) < n:
+        cand = DEFAULT_MULTI_ACTOR_COLORS[idx % len(DEFAULT_MULTI_ACTOR_COLORS)]
+        idx += 1
+        if idx <= len(DEFAULT_MULTI_ACTOR_COLORS) and cand in used_canon:
+            continue
+        result.append(cand)
+        used_canon.add(cand)
+    return result
+
+
+def resolve_actor_colors(color_spec: str, n_actors: int) -> list:
+    """Resolve per-actor RGBA tuples for 1..N actors."""
+    return [resolve_mannequin_rgb(c) for c in resolve_actor_color_names(color_spec, n_actors)]
+
+
+def compute_actor_visibility_mask(
+    valid_mask: np.ndarray,
+    *,
+    max_gap_frames: int = 10,
+    boundary_pad_frames: int = 5,
+    ensure_non_empty: bool = True,
+) -> np.ndarray:
+    """Convert per-frame detection valid_mask (N, T) to a clean render visibility mask.
+
+    - Keeps short mid-clip occlusions (<= max_gap_frames consecutive invalid frames) visible
+      since GVHMR/ANNY interpolates short blinks smoothly.
+    - Hides long mid-clip occlusions (> max_gap_frames) so linearly interpolated ghost/flying
+      poses during full occlusions or shot cuts are never rendered.
+    - Keeps tiny leading/trailing boundary misses (<= boundary_pad_frames at clip start/end)
+      visible to avoid dropping an actor on Frame 0 or the final frame.
+    - When ensure_non_empty=True, guarantees no frame renders an empty studio by showing the
+      actor with the nearest valid frame on any otherwise all-hidden frame.
+    """
+    vm = np.asarray(valid_mask, dtype=bool)
+    if vm.ndim == 1:
+        vm = vm[None, :]
+    n_actors, t_len = vm.shape
+    if n_actors == 0 or t_len == 0:
+        return np.zeros((n_actors, t_len), dtype=bool)
+
+    max_gap = max(0, int(max_gap_frames))
+    b_pad = max(0, int(boundary_pad_frames))
+    vis = vm.copy()
+    valid_indices_per_actor = []
+    for ai in range(n_actors):
+        nz = np.flatnonzero(vm[ai])
+        valid_indices_per_actor.append(nz)
+        if nz.size == 0:
+            continue
+        first_v = int(nz[0])
+        last_v = int(nz[-1])
+        # Keep short boundary misses at clip start/end visible
+        if first_v > 0 and first_v <= b_pad:
+            vis[ai, :first_v] = True
+        if last_v < t_len - 1 and (t_len - 1 - last_v) <= b_pad:
+            vis[ai, last_v + 1 :] = True
+        # Bridge only short internal invalid runs (<= max_gap consecutive frames)
+        if nz.size >= 2 and max_gap > 0:
+            for k in range(nz.size - 1):
+                a_idx = int(nz[k])
+                b_idx = int(nz[k + 1])
+                gap_len = b_idx - a_idx - 1
+                if 0 < gap_len <= max_gap:
+                    vis[ai, a_idx + 1 : b_idx] = True
+
+    if ensure_non_empty:
+        empty_frames = np.flatnonzero(~vis.any(axis=0))
+        if empty_frames.size > 0:
+            for f in empty_frames:
+                best_ai = 0
+                best_dist = t_len + 1
+                for ai, nz in enumerate(valid_indices_per_actor):
+                    if nz.size == 0:
+                        continue
+                    pos = int(np.searchsorted(nz, f))
+                    dists = []
+                    if pos < nz.size:
+                        dists.append(abs(int(nz[pos]) - int(f)))
+                    if pos > 0:
+                        dists.append(abs(int(nz[pos - 1]) - int(f)))
+                    d = min(dists) if dists else (t_len + 1)
+                    if d < best_dist:
+                        best_dist = d
+                        best_ai = ai
+                vis[best_ai, int(f)] = True
+    return vis
+
+
+def compute_group_framing_inputs(
+    actors_verts: np.ndarray,
+    actors_root_traj: np.ndarray,
+    actors_valid_mask: np.ndarray = None,
+):
+    """Build combined (group_root_traj, group_verts) for studio framing across N actors.
+
+    For N == 1, returns (actors_root_traj[0], actors_verts[0]) unchanged.
+    For N > 1, computes visibility-weighted group centroid trajectory and concatenates all actor
+    vertices per frame (T, N*V, 3) so compute_studio_cam_trajectory automatically fits all actors.
+    """
+    av = np.asarray(actors_verts, dtype=np.float32)
+    ar = np.asarray(actors_root_traj, dtype=np.float32)
+    if av.ndim != 4 or ar.ndim != 3:
+        raise ValueError(f"Expected actors_verts (N,T,V,3) and actors_root_traj (N,T,3), got {av.shape} & {ar.shape}")
+    n_actors, t_len, n_verts, _ = av.shape
+    if n_actors == 1:
+        return ar[0], av[0]
+
+    if actors_valid_mask is not None:
+        vis = compute_actor_visibility_mask(actors_valid_mask)
+        w = vis.astype(np.float32)  # (N, T)
+        w_sum = w.sum(axis=0)  # (T,)
+        group_root = np.empty((t_len, 3), dtype=np.float32)
+        av_framed = av.copy()
+        for f in range(t_len):
+            if w_sum[f] > 0.0:
+                group_root[f] = (ar[:, f, :] * w[:, f : f + 1]).sum(axis=0) / w_sum[f]
+                if w_sum[f] < n_actors:
+                    first_vis = int(np.flatnonzero(vis[:, f])[0])
+                    av_framed[~vis[:, f], f] = av[first_vis, f]
+            else:
+                group_root[f] = ar[:, f, :].mean(axis=0)
+    else:
+        group_root = ar.mean(axis=0).astype(np.float32)
+        av_framed = av
+
+    group_verts = av_framed.transpose(1, 0, 2, 3).reshape(t_len, n_actors * n_verts, 3)
+    return group_root, group_verts
 
 
 def normalize_follow_mode(mode: str = "smooth") -> str:
@@ -627,16 +812,20 @@ def compute_bodykun_joint_radii(
     return specs
 
 
-def make_bodykun_joint_mat(color_name: str = None):
+def make_bodykun_joint_mat(color_name: str = None, mat_name: str = "BodykunJointMatV4"):
     """Dark contrasting matte articulation material for Body-kun joints & waist seam."""
     key = (MANNEQUIN_COLOR if color_name is None else color_name).strip().lower()
     if key in ("cobalt", "blue"):
         rgba = (0.045, 0.085, 0.20, 1.0)
     elif key in ("crimson", "red"):
         rgba = (0.20, 0.045, 0.055, 1.0)
+    elif key in ("emerald", "green"):
+        rgba = (0.04, 0.18, 0.11, 1.0)
+    elif key in ("amber", "gold"):
+        rgba = (0.24, 0.15, 0.04, 1.0)
     else:
         rgba = (0.14, 0.15, 0.17, 1.0)
-    mat = bpy.data.materials.new("BodykunJointMatV4")
+    mat = bpy.data.materials.new(mat_name)
     mat.use_nodes = True
     bsdf = mat.node_tree.nodes.get("Principled BSDF")
     bsdf.inputs["Base Color"].default_value = rgba
@@ -652,15 +841,18 @@ def build_bodykun_joint_objects(
     bodykun_joints: np.ndarray,
     joint_names=None,
     color_name: str = None,
+    name_prefix: str = "",
 ):
     """Create Blender sphere/ring meshes for Body-kun articulation seams."""
     specs = compute_bodykun_joint_radii(verts, bodykun_joints, joint_names=joint_names)
-    mat = make_bodykun_joint_mat(color_name=color_name)
+    mat_name = f"BodykunJointMatV4_{name_prefix}" if name_prefix else "BodykunJointMatV4"
+    mat = make_bodykun_joint_mat(color_name=color_name, mat_name=mat_name)
     objs = {}
     for name, cfg in specs.items():
         ji = cfg["index"]
         r = cfg["radius"]
         loc0 = tuple(float(x) for x in bodykun_joints[0, ji])
+        obj_name = f"BodykunJoint_{name_prefix}_{name}" if name_prefix else f"BodykunJoint_{name}"
         if cfg["kind"] == "ring":
             # Build unit-radius torus in local (X=lat, Y=ant, Z=up) and scale X/Y to exact waist ellipse
             bpy.ops.mesh.primitive_torus_add(
@@ -671,7 +863,7 @@ def build_bodykun_joint_objects(
                 location=loc0,
             )
             jobj = bpy.context.active_object
-            jobj.name = f"BodykunJoint_{name}"
+            jobj.name = obj_name
             rx = float(cfg.get("radius_lat", r))
             ry = float(cfg.get("radius_ap", r * 0.72))
             # Keep vertical ring thickness ~0.55cm so it reads as a crisp Body-kun seam groove, never a hula hoop
@@ -684,7 +876,7 @@ def build_bodykun_joint_objects(
                 location=loc0,
             )
             jobj = bpy.context.active_object
-            jobj.name = f"BodykunJoint_{name}"
+            jobj.name = obj_name
         jobj.data.polygons.foreach_set("use_smooth", [True] * len(jobj.data.polygons))
         jobj.data.materials.append(mat)
         objs[name] = (jobj, ji, cfg["kind"], cfg)
@@ -738,8 +930,8 @@ def update_bodykun_joint_objects(joint_objs: dict, bodykun_joints_frame: np.ndar
 
 def configure_gpu(scene):
     prefs = bpy.context.preferences.addons["cycles"].preferences
-    req_backend = os.environ.get("CYCLES_BACKEND", "CUDA").strip().upper()
-    candidates = ["CUDA", "OPTIX"] if req_backend == "AUTO" else [req_backend, "CUDA"]
+    req_backend = os.environ.get("CYCLES_BACKEND", "AUTO").strip().upper()
+    candidates = ["CUDA", "OPTIX", "METAL"] if req_backend == "AUTO" else [req_backend, "CUDA", "METAL"]
     active = "CPU"
     for backend in candidates:
         try:
@@ -776,15 +968,16 @@ def configure_gpu(scene):
     return active
 
 
-def make_sculptural_clay_mat(color_name: str = None):
-    """Sculptural studio clay/mannequin material (supports clay | white | cobalt | crimson) with crisp AO creases."""
-    base_rgba = resolve_mannequin_rgb(MANNEQUIN_COLOR if color_name is None else color_name)
-    mat = bpy.data.materials.new("StudioSculpturalClayV4")
+def make_sculptural_clay_mat(color_name: str = None, mat_name: str = "StudioSculpturalClayV4"):
+    """Sculptural studio clay/mannequin material (supports clay | white | cobalt | crimson | emerald | amber) with crisp AO creases."""
+    key = (MANNEQUIN_COLOR if color_name is None else color_name).strip().lower()
+    base_rgba = resolve_mannequin_rgb(key)
+    mat = bpy.data.materials.new(mat_name)
     mat.use_nodes = True
     nodes = mat.node_tree.nodes
     links = mat.node_tree.links
     bsdf = nodes.get("Principled BSDF")
-    is_tinted = (MANNEQUIN_COLOR if color_name is None else color_name) in ("cobalt", "blue", "crimson", "red")
+    is_tinted = key in ("cobalt", "blue", "crimson", "red", "emerald", "green", "amber", "gold") or _is_rgb_triple(key)
     bsdf.inputs["Roughness"].default_value = 0.42 if is_tinted else 0.48
     bsdf.inputs["Metallic"].default_value = 0.0
     if "Specular IOR Level" in bsdf.inputs:
@@ -969,26 +1162,74 @@ def main():
     t0 = time.time()
     os.makedirs(OUT_DIR, exist_ok=True)
     data = np.load(SMPL_NPZ, allow_pickle=True)
-    verts = data["verts"].astype(np.float32)
     faces = data["faces"].astype(np.int32)
-    root_traj = data["root_traj"].astype(np.float32) if "root_traj" in data else verts.mean(axis=1)
+    if "actors_verts" in data:
+        actors_verts = data["actors_verts"].astype(np.float32)
+        if actors_verts.ndim == 3:
+            actors_verts = actors_verts[None, ...]
+    else:
+        actors_verts = data["verts"].astype(np.float32)[None, ...]
+    N_ACTORS, T, V, _ = actors_verts.shape
+
+    if "actors_root_traj" in data:
+        actors_root_traj = data["actors_root_traj"].astype(np.float32)
+        if actors_root_traj.ndim == 2:
+            actors_root_traj = actors_root_traj[None, ...]
+    elif "root_traj" in data and N_ACTORS == 1:
+        actors_root_traj = data["root_traj"].astype(np.float32)[None, ...]
+    else:
+        actors_root_traj = actors_verts.mean(axis=2)
+
+    if "actors_valid_mask" in data:
+        actors_valid_mask = data["actors_valid_mask"].astype(bool)
+        if actors_valid_mask.ndim == 1:
+            actors_valid_mask = actors_valid_mask[None, ...]
+    else:
+        actors_valid_mask = np.ones((N_ACTORS, T), dtype=bool)
+
+    actors_vis_mask = (
+        compute_actor_visibility_mask(
+            actors_valid_mask,
+            max_gap_frames=MAX_OCCLUSION_BRIDGE_FRAMES,
+            boundary_pad_frames=BOUNDARY_PAD_FRAMES,
+        )
+        if (N_ACTORS > 1 and HIDE_OUT_OF_RANGE_ACTORS)
+        else np.ones((N_ACTORS, T), dtype=bool)
+    )
+
     cam_loc_anim = data["cam_loc_anim"].astype(np.float32) if "cam_loc_anim" in data else None
     cam_rot_anim = data["cam_rot_anim"].astype(np.float32) if "cam_rot_anim" in data else None
     cam_intr = data["cam_intrinsics"].astype(np.float32) if "cam_intrinsics" in data else None
     head_vertices = data["head_vertices"].astype(np.int32) if "head_vertices" in data else None
-    bodykun_joints = data["bodykun_joints"].astype(np.float32) if "bodykun_joints" in data else None
+
+    if "actors_bodykun_joints" in data:
+        actors_bodykun_joints = data["actors_bodykun_joints"].astype(np.float32)
+        if actors_bodykun_joints.ndim == 3:
+            actors_bodykun_joints = actors_bodykun_joints[None, ...]
+    elif "bodykun_joints" in data and N_ACTORS == 1:
+        actors_bodykun_joints = data["bodykun_joints"].astype(np.float32)[None, ...]
+    else:
+        actors_bodykun_joints = None
+
     bodykun_joint_names = (
         [str(x) for x in data["bodykun_joint_names"].tolist()] if "bodykun_joint_names" in data else None
     )
-    T, V, _ = verts.shape
+
+    actor_color_names = resolve_actor_color_names(MANNEQUIN_COLOR, N_ACTORS)
+
     if FACELESS_EGG_HEAD:
         t_egg = time.time()
-        verts = smooth_head_to_faceless_egg(verts, faces, head_vertices=head_vertices)
-        print(f"[BlenderV4] Applied FACELESS_EGG_HEAD topology-locked smoothing in {time.time() - t_egg:.2f}s", flush=True)
+        for ai in range(N_ACTORS):
+            actors_verts[ai] = smooth_head_to_faceless_egg(actors_verts[ai], faces, head_vertices=head_vertices)
+        print(
+            f"[BlenderV4] Applied FACELESS_EGG_HEAD topology-locked smoothing to {N_ACTORS} actor(s) "
+            f"in {time.time() - t_egg:.2f}s",
+            flush=True,
+        )
     print(
-        f"[BlenderV4] Loaded {SMPL_NPZ}: T={T} verts={V} faces={len(faces)} {RES_W}x{RES_H}@{FPS}fps "
-        f"mode={CAM_MODE} color={MANNEQUIN_COLOR} floor={FLOOR_MODE} egg_head={int(FACELESS_EGG_HEAD)} "
-        f"bodykun={int(BODYKUN_JOINTS and bodykun_joints is not None)}",
+        f"[BlenderV4] Loaded {SMPL_NPZ}: actors={N_ACTORS} T={T} verts={V} faces={len(faces)} {RES_W}x{RES_H}@{FPS}fps "
+        f"mode={CAM_MODE} colors={','.join(actor_color_names)} floor={FLOOR_MODE} egg_head={int(FACELESS_EGG_HEAD)} "
+        f"bodykun={int(BODYKUN_JOINTS and actors_bodykun_joints is not None)}",
         flush=True,
     )
 
@@ -1020,42 +1261,64 @@ def main():
         scene.view_settings.look = "Medium High Contrast"
     scene.view_settings.exposure = -0.32
 
-    cx = float(np.median(root_traj[:, 0]))
-    cy = float(np.median(root_traj[:, 1]))
-    x_travel = float(np.ptp(root_traj[:, 0]))
-    y_back_max = float(np.max(root_traj[:, 1]))
+    group_root_traj, group_verts = compute_group_framing_inputs(
+        actors_verts=actors_verts,
+        actors_root_traj=actors_root_traj,
+        actors_valid_mask=actors_valid_mask if N_ACTORS > 1 else None,
+    )
+    cx = float(np.median(group_root_traj[:, 0]))
+    cy = float(np.median(group_root_traj[:, 1]))
+    x_travel = float(np.max(actors_root_traj[:, :, 0]) - np.min(actors_root_traj[:, :, 0]))
+    y_back_max = float(np.max(actors_root_traj[:, :, 1]))
 
     build_studio_room(cx=cx, cy=cy, x_extent=x_travel, y_back_max=y_back_max)
     build_sculptural_lights(cx=cx, cy=cy)
 
-    mesh = bpy.data.meshes.new("ANNYWhiteModelMesh")
-    mesh.from_pydata(verts[0].tolist(), [], faces.tolist())
-    mesh.update()
-    mesh.polygons.foreach_set("use_smooth", [True] * len(mesh.polygons))
-    obj = bpy.data.objects.new("ANNYWhiteModel", mesh)
-    bpy.context.collection.objects.link(obj)
-    obj.data.materials.append(make_sculptural_clay_mat())
+    actor_meshes = []
+    actor_objs = []
+    actor_bodykun_objs = []
+    for ai in range(N_ACTORS):
+        mesh_name = "ANNYWhiteModelMesh" if N_ACTORS == 1 else f"ANNYWhiteModelMesh_{ai}"
+        obj_name = "ANNYWhiteModel" if N_ACTORS == 1 else f"ANNYWhiteModel_{ai}"
+        mat_name = "StudioSculpturalClayV4" if N_ACTORS == 1 else f"StudioSculpturalClayV4_{ai}"
+        mesh_i = bpy.data.meshes.new(mesh_name)
+        mesh_i.from_pydata(actors_verts[ai, 0].tolist(), [], faces.tolist())
+        mesh_i.update()
+        mesh_i.polygons.foreach_set("use_smooth", [True] * len(mesh_i.polygons))
+        obj_i = bpy.data.objects.new(obj_name, mesh_i)
+        bpy.context.collection.objects.link(obj_i)
+        obj_i.data.materials.append(make_sculptural_clay_mat(color_name=actor_color_names[ai], mat_name=mat_name))
 
-    if SUBSURF_LEVELS > 0:
-        sub = obj.modifiers.new(name="Subsurf", type="SUBSURF")
-        sub.levels = SUBSURF_LEVELS
-        sub.render_levels = SUBSURF_LEVELS
+        if SUBSURF_LEVELS > 0:
+            sub = obj_i.modifiers.new(name="Subsurf", type="SUBSURF")
+            sub.levels = SUBSURF_LEVELS
+            sub.render_levels = SUBSURF_LEVELS
 
-    bodykun_objs = None
-    if BODYKUN_JOINTS:
-        if bodykun_joints is not None and bodykun_joints.shape[0] == T:
-            bodykun_objs, bk_specs = build_bodykun_joint_objects(
-                verts=verts,
-                bodykun_joints=bodykun_joints,
-                joint_names=bodykun_joint_names,
-            )
-            bk_summary = ", ".join(f"{k}={v['radius'] * 100:.1f}cm" for k, v in bk_specs.items())
-            print(
-                f"[BlenderV4] Enabled BODYKUN_JOINTS ({len(bodykun_objs)} joints: {bk_summary})",
-                flush=True,
-            )
-        else:
-            print("[BlenderV4] WARNING: BODYKUN_JOINTS=1 requested but NPZ lacks 'bodykun_joints'; skipping", flush=True)
+        actor_meshes.append(mesh_i)
+        actor_objs.append(obj_i)
+
+        bk_objs_i = None
+        if BODYKUN_JOINTS:
+            if (
+                actors_bodykun_joints is not None
+                and ai < actors_bodykun_joints.shape[0]
+                and actors_bodykun_joints.shape[1] == T
+            ):
+                bk_objs_i, bk_specs = build_bodykun_joint_objects(
+                    verts=actors_verts[ai],
+                    bodykun_joints=actors_bodykun_joints[ai],
+                    joint_names=bodykun_joint_names,
+                    color_name=actor_color_names[ai],
+                    name_prefix="" if N_ACTORS == 1 else f"a{ai}",
+                )
+                bk_summary = ", ".join(f"{k}={v['radius'] * 100:.1f}cm" for k, v in bk_specs.items())
+                print(
+                    f"[BlenderV4] Enabled BODYKUN_JOINTS actor={ai} ({len(bk_objs_i)} joints: {bk_summary})",
+                    flush=True,
+                )
+            elif ai == 0:
+                print("[BlenderV4] WARNING: BODYKUN_JOINTS=1 requested but NPZ lacks 'bodykun_joints'; skipping", flush=True)
+        actor_bodykun_objs.append(bk_objs_i)
 
     cam_data = bpy.data.cameras.new("StudioCam")
     cam_obj = bpy.data.objects.new("StudioCam", cam_data)
@@ -1076,8 +1339,8 @@ def main():
         print(f"[BlenderV4] MATCH_SOURCE_ANIM camera: lens={cam_data.lens:.1f}mm, backend={backend}, samples={RENDER_SAMPLES}", flush=True)
     else:
         studio_cam_locs, studio_cam_targets, lens_mm, cam_info = compute_studio_cam_trajectory(
-            root_traj=root_traj,
-            verts=verts,
+            root_traj=group_root_traj,
+            verts=group_verts,
             fps=float(FPS),
             cam_mode=CAM_MODE,
             follow_mode=STUDIO_CAM_FOLLOW,
@@ -1108,10 +1371,19 @@ def main():
     for idx_i, f in enumerate(frame_indices):
         if f < 0 or f >= T:
             continue
-        mesh.vertices.foreach_set("co", verts[f].ravel().tolist())
-        mesh.update()
-        if bodykun_objs is not None:
-            update_bodykun_joint_objects(bodykun_objs, bodykun_joints[f])
+        for ai in range(N_ACTORS):
+            hide = not bool(actors_vis_mask[ai, f])
+            actor_objs[ai].hide_render = hide
+            actor_objs[ai].hide_viewport = hide
+            if not hide:
+                actor_meshes[ai].vertices.foreach_set("co", actors_verts[ai, f].ravel().tolist())
+                actor_meshes[ai].update()
+            if actor_bodykun_objs[ai] is not None:
+                for item in actor_bodykun_objs[ai].values():
+                    item[0].hide_render = hide
+                    item[0].hide_viewport = hide
+                if not hide:
+                    update_bodykun_joint_objects(actor_bodykun_objs[ai], actors_bodykun_joints[ai, f])
         if use_anim_cam:
             cam_obj.location = Vector(cam_loc_anim[f].tolist())
             rot_m = Matrix(cam_rot_anim[f].tolist())

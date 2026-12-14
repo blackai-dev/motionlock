@@ -97,13 +97,13 @@ python3 -m chain.cli mcp-config
 ```
 
 - **Agent Skills (`skills/`)**: [`motionlock-colab-whitebox`](skills/motionlock-colab-whitebox/SKILL.md) · [`director-prompt-core`](skills/director-prompt-core/SKILL.md) (incl. [5-block restyle template](skills/director-prompt-core/references/whitemodel-restyle-template.md)) · [`motionlock-chain`](skills/motionlock-chain/SKILL.md) (`>20s` tail-frame chaining) · [`acestep-colab-bgm`](skills/acestep-colab-bgm/SKILL.md) (free Colab AI BGM).
-- **Batch Colab CLI**: [`smpl_3d/scripts/run_colab_v4.sh`](smpl_3d/scripts/run_colab_v4.sh) (supports `CAM_MODE`, `STUDIO_CAM_FOLLOW`, `MANNEQUIN_COLOR`, `FACELESS_EGG_HEAD`, `FLOOR_MODE`, `BODYKUN_JOINTS`) · QA CLI: `python3 -m chain.cli compare` & `cuts`.
+- **Batch Colab CLI**: [`smpl_3d/scripts/run_colab_v4.sh`](smpl_3d/scripts/run_colab_v4.sh) (supports `CAM_MODE`, `STUDIO_CAM_FOLLOW`, `MANNEQUIN_COLOR` incl. comma-separated multi-color e.g. `cobalt,crimson`, `FACELESS_EGG_HEAD`, `FLOOR_MODE`, `BODYKUN_JOINTS`, `MAX_PERSONS` default `1` / `2..4` for shared-world multi-person with auto contrasting colors `cobalt → crimson → emerald → amber`, `MIN_TRACK_RATIO`) · QA CLI: `python3 -m chain.cli compare` & `cuts`.
 - **Full Technical Specs & Extra Scripts**: [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md) · [`docs/WHITEBOX_V4_MATH.md`](docs/WHITEBOX_V4_MATH.md) · [`PROMPTS.md`](PROMPTS.md).
 
 ### Run Tests
 ```bash
 pip install pytest
-python3 -m pytest -v chain/ smpl_3d/test_motionlock_v03.py smpl_3d/test_anny_backend.py smpl_3d/test_whitebox_v4.py smpl_3d/test_blender_studio_anny.py tools/test_showcase_kit.py
+python3 -m pytest -v chain/ smpl_3d/test_motionlock_v03.py smpl_3d/test_anny_backend.py smpl_3d/test_whitebox_v4.py smpl_3d/test_blender_studio_anny.py smpl_3d/test_multi_person.py tools/test_showcase_kit.py
 ```
 
 </details>

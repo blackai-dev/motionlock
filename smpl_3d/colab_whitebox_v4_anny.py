@@ -569,11 +569,172 @@ def resolve_render_resolution(res_w_env: str, res_h_env: str, w_vid: int, h_vid:
     return rw, rh
 
 
+def align_actor_incam_to_shared_world(
+    R_go_in: np.ndarray,
+    tr_in: np.ndarray,
+    J0_rest: np.ndarray,
+    R_c_from_W: np.ndarray,
+    t_c_from_W: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Map any actor's camera-frame pose (R_go_in, tr_in) into a shared world frame.
+
+    Because GVHMR predicts ``smpl_params_incam`` for every tracked person inside the exact
+    same shared camera coordinate system (``K_fullimg``), inverting the shared world->camera
+    extrinsics ``(R_c_from_W, t_c_from_W)`` anchors every actor into ONE common Z-up world
+    with exact 3D relative depth, inter-person spacing, and 2D pixel projection identity:
+      ``R_c_from_W @ X_W + t_c_from_W == X_incam`` identically for every vertex at every frame.
+    """
+    R_in = np.asarray(R_go_in, dtype=np.float64)
+    t_in = np.asarray(tr_in, dtype=np.float64)
+    J0 = np.asarray(J0_rest, dtype=np.float64)
+    R_cw = np.asarray(R_c_from_W, dtype=np.float64)
+    t_cw = np.asarray(t_c_from_W, dtype=np.float64)
+
+    R_go_W = np.einsum("tba,tbc->tac", R_cw, R_in)
+    p0_in = J0[None, :] + t_in
+    p0_W = np.einsum("tba,tb->ta", R_cw, p0_in - t_cw)
+    tr_W = p0_W - J0[None, :]
+    return R_go_W, tr_W
+
+
+def match_rtmpose_detections_to_tracks(
+    det_pts: Optional[np.ndarray],
+    det_scs: Optional[np.ndarray],
+    track_bboxes_xyxy: np.ndarray,
+    w_vid: int,
+    h_vid: int,
+    *,
+    valid_mask: Optional[np.ndarray] = None,
+    min_score: float = 0.05,
+) -> List[Optional[int]]:
+    """Assign per-frame RTMPose whole-body detections to N actor track bboxes without ID swap.
+
+    Uses keypoints-inside-bbox fraction + bbox IoU + normalized center proximity, then solves
+    exact maximum-weight bipartite matching (permutations for N<=6, greedy fallback for N>6).
+    Returns a list of length N with matched detection index or ``None``.
+    """
+    import itertools
+
+    bboxes = np.asarray(track_bboxes_xyxy, dtype=np.float64)
+    n_tracks = int(bboxes.shape[0])
+    out: List[Optional[int]] = [None] * n_tracks
+    if det_pts is None or det_scs is None or len(det_pts) == 0 or n_tracks == 0:
+        return out
+
+    pts = np.asarray(det_pts, dtype=np.float64)
+    scs = np.asarray(det_scs, dtype=np.float64)
+    n_dets = int(pts.shape[0])
+    diag = max(float(math.hypot(w_vid, h_vid)), 1.0)
+
+    det_info = []
+    for di in range(n_dets):
+        body_sc = scs[di, :17]
+        vis = body_sc > 0.8
+        if not vis.any():
+            vis = body_sc > 0.2
+        if not vis.any():
+            vis = np.ones(17, dtype=bool)
+        bpts = pts[di, :17][vis]
+        dx1, dy1 = float(bpts[:, 0].min()), float(bpts[:, 1].min())
+        dx2, dy2 = float(bpts[:, 0].max()), float(bpts[:, 1].max())
+        pad_x = 0.12 * max(dx2 - dx1, 16.0)
+        pad_y = 0.12 * max(dy2 - dy1, 24.0)
+        det_info.append(
+            (
+                bpts,
+                np.array([dx1 - pad_x, dy1 - pad_y, dx2 + pad_x, dy2 + pad_y], dtype=np.float64),
+                bpts.mean(axis=0),
+                float(np.mean(body_sc)),
+            )
+        )
+
+    score_mat = np.full((n_tracks, n_dets), -1e9, dtype=np.float64)
+    for ti in range(n_tracks):
+        if valid_mask is not None and not bool(valid_mask[ti]):
+            continue
+        tb = bboxes[ti]
+        tw = max(float(tb[2] - tb[0]), 1.0)
+        th = max(float(tb[3] - tb[1]), 1.0)
+        tc = np.array([0.5 * (tb[0] + tb[2]), 0.5 * (tb[1] + tb[3])], dtype=np.float64)
+        exp_x = 0.15 * tw
+        exp_y = 0.15 * th
+        for di, (bpts, db, dc, mean_sc) in enumerate(det_info):
+            inside = (
+                (bpts[:, 0] >= tb[0] - exp_x)
+                & (bpts[:, 0] <= tb[2] + exp_x)
+                & (bpts[:, 1] >= tb[1] - exp_y)
+                & (bpts[:, 1] <= tb[3] + exp_y)
+            )
+            in_frac = float(inside.mean())
+            ix1, iy1 = max(tb[0], db[0]), max(tb[1], db[1])
+            ix2, iy2 = min(tb[2], db[2]), min(tb[3], db[3])
+            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+            area_t = tw * th
+            area_d = max(0.0, db[2] - db[0]) * max(0.0, db[3] - db[1])
+            iou = inter / max(area_t + area_d - inter, 1e-6)
+            cdist = float(np.linalg.norm(dc - tc)) / diag
+            if in_frac <= 0.0 and iou <= 0.0 and cdist > 0.25:
+                continue
+            sc = 1.6 * in_frac + 1.4 * iou + 0.12 * min(mean_sc, 6.0) - 2.2 * cdist
+            if sc >= float(min_score):
+                score_mat[ti, di] = sc
+
+    active_tracks = [ti for ti in range(n_tracks) if np.any(score_mat[ti] > -1e8)]
+    if not active_tracks:
+        return out
+
+    if len(active_tracks) <= 6 and n_dets <= 8:
+        best_total = -1e18
+        best_assign: Tuple[Optional[int], ...] = tuple([None] * len(active_tracks))
+        det_choices = [None] + list(range(n_dets))
+        for choice in itertools.product(det_choices, repeat=len(active_tracks)):
+            used = set()
+            valid = True
+            total = 0.0
+            for idx_k, di in enumerate(choice):
+                if di is None:
+                    continue
+                if di in used:
+                    valid = False
+                    break
+                s_val = float(score_mat[active_tracks[idx_k], di])
+                if s_val <= -1e8:
+                    valid = False
+                    break
+                used.add(di)
+                total += s_val
+            if valid and total > best_total:
+                best_total = total
+                best_assign = choice
+        for idx_k, di in enumerate(best_assign):
+            out[active_tracks[idx_k]] = di
+        return out
+
+    # Greedy fallback for large crowds
+    pairs = []
+    for ti in active_tracks:
+        for di in range(n_dets):
+            if score_mat[ti, di] > -1e8:
+                pairs.append((float(score_mat[ti, di]), ti, di))
+    pairs.sort(reverse=True)
+    used_t, used_d = set(), set()
+    for _, ti, di in pairs:
+        if ti in used_t or di in used_d:
+            continue
+        out[ti] = di
+        used_t.add(ti)
+        used_d.add(di)
+    return out
+
+
 def validate_apache2_anny_export_payload(payload: Dict[str, np.ndarray]) -> None:
     """Fail-closed contract guard guaranteeing 100% Apache-2.0 ANNY geometry and zero SMPL-X/MANO leakage."""
-    leaked = FORBIDDEN_EXPORT_KEYS.intersection(payload.keys())
-    if leaked:
-        raise ValueError(f"Export license guard failed: forbidden SMPL/MANO keys present: {sorted(leaked)}")
+    for key in payload.keys():
+        if key in FORBIDDEN_EXPORT_KEYS:
+            raise ValueError(f"Export license guard failed: forbidden SMPL/MANO keys present: {[key]}")
+        for forb in FORBIDDEN_EXPORT_KEYS:
+            if key.endswith(f"_{forb}"):
+                raise ValueError(f"Export license guard failed: forbidden SMPL/MANO keys present: {[key]}")
     verts = payload.get("verts")
     faces = payload.get("faces")
     if verts is None or faces is None:
@@ -582,6 +743,10 @@ def validate_apache2_anny_export_payload(payload: Dict[str, np.ndarray]) -> None
         raise ValueError(f"Expected native ANNY (T, 13718, 3) vertices, got {verts.shape}")
     if faces.ndim != 2 or faces.shape != (27420, 3):
         raise ValueError(f"Expected native ANNY (27420, 3) triangle faces, got {faces.shape}")
+    if "actors_verts" in payload:
+        av = payload["actors_verts"]
+        if av.ndim != 4 or av.shape[2] != 13718 or av.shape[3] != 3:
+            raise ValueError(f"Expected native ANNY (N, T, 13718, 3) actors_verts, got {av.shape}")
 
 
 # ---------------------------------------------------------------------------
@@ -692,9 +857,1433 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--camera-cut-window", default=os.environ.get("CAMERA_CUT_WINDOW", "auto"))
     p.add_argument("--allow-airborne", default=os.environ.get("ALLOW_AIRBORNE", "1"))
     p.add_argument("--static-cam", default=os.environ.get("STATIC_CAM", "1"))
+    p.add_argument("--max-persons", type=int, default=int(os.environ.get("MAX_PERSONS", "1")))
+    p.add_argument("--min-track-ratio", type=float, default=float(os.environ.get("MIN_TRACK_RATIO", "0.25")))
     p.add_argument("--skip-blender", action="store_true", default=os.environ.get("SKIP_BLENDER", "0") == "1")
     p.add_argument("--no-install", action="store_true", help="Skip automatic pip dependency check")
     return p.parse_args()
+
+
+def _as_numpy_f32(val) -> np.ndarray:
+    if hasattr(val, "detach"):
+        return val.detach().cpu().float().numpy().astype(np.float32)
+    return np.asarray(val, dtype=np.float32)
+
+
+def _parse_gvhmr_actors(raw_pt: dict, t_vid: int):
+    """Normalize single-person or multi-person GVHMR .pt payload into a unified actor list.
+
+    Returns ``(actors_list, primary_idx, K_np, T)`` where each item in ``actors_list`` has:
+      ``actor_idx, track_id, incam, globp, bbx_xyxy (T,4)|None, valid_mask (T,)``
+    """
+    if bool(raw_pt.get("multi_person", False)) and raw_pt.get("actors"):
+        raw_actors = raw_pt["actors"]
+        K_raw = raw_pt["K_fullimg"] if "K_fullimg" in raw_pt else raw_actors[0]["K_fullimg"]
+        K_full = _as_numpy_f32(K_raw)
+        t_min = min([t_vid] + [int(a["smpl_params_global"]["global_orient"].shape[0]) for a in raw_actors])
+        primary_idx = int(raw_pt.get("primary_actor_idx", 0))
+        primary_idx = max(0, min(primary_idx, len(raw_actors) - 1))
+        actors = []
+        for idx, a in enumerate(raw_actors):
+            bbx = a.get("bbx_xyxy", None)
+            bbx_np = np.asarray(bbx[:t_min], dtype=np.float32) if bbx is not None else None
+            vm = a.get("valid_mask", None)
+            vm_np = np.asarray(vm[:t_min], dtype=bool) if vm is not None else np.ones((t_min,), dtype=bool)
+            actors.append(
+                {
+                    "actor_idx": idx,
+                    "track_id": int(a.get("track_id", idx)),
+                    "incam": a["smpl_params_incam"],
+                    "globp": a["smpl_params_global"],
+                    "bbx_xyxy": bbx_np,
+                    "valid_mask": vm_np,
+                }
+            )
+        return actors, primary_idx, K_full[:t_min], t_min
+
+    incam = raw_pt["smpl_params_incam"]
+    globp = raw_pt["smpl_params_global"]
+    K_full = _as_numpy_f32(raw_pt["K_fullimg"])
+    t_min = min(t_vid, int(globp["global_orient"].shape[0]))
+    mt = raw_pt.get("motionlock_track", {})
+    bbx = mt.get("bbx_xyxy", None) if isinstance(mt, dict) else None
+    bbx_np = np.asarray(bbx[:t_min], dtype=np.float32) if bbx is not None else None
+    vm = mt.get("valid_mask", None) if isinstance(mt, dict) else None
+    vm_np = np.asarray(vm[:t_min], dtype=bool) if vm is not None else np.ones((t_min,), dtype=bool)
+    return (
+        [
+            {
+                "actor_idx": 0,
+                "track_id": int(mt.get("track_id", 0)) if isinstance(mt, dict) else 0,
+                "incam": incam,
+                "globp": globp,
+                "bbx_xyxy": bbx_np,
+                "valid_mask": vm_np,
+            }
+        ],
+        0,
+        K_full[:t_min],
+        t_min,
+    )
+
+
+def compute_shared_floor_dip_lift(
+    actors_verts: np.ndarray,
+    actors_valid_mask: Optional[np.ndarray] = None,
+    dip_thresh: float = -0.002,
+    max_gap_frames: int = 10,
+    boundary_pad_frames: int = 5,
+) -> np.ndarray:
+    """Compute per-frame shared floor dip lift (T,) using only visible actors per frame.
+
+    Uses the same visibility rules as Blender's ``compute_actor_visibility_mask`` (bridge short
+    gaps <= max_gap_frames, hide long occlusions, pad short boundary misses) so hidden actors
+    dipping below Z=0 never lift visible actors off the floor.
+    """
+    av = np.asarray(actors_verts, dtype=np.float32)
+    if av.ndim != 4:
+        raise ValueError(f"Expected actors_verts shape (N, T, V, 3), got {av.shape}")
+    n_actors, t_len = av.shape[0], av.shape[1]
+    min_z = av[..., 2].min(axis=2)  # (N, T)
+
+    if actors_valid_mask is not None:
+        vm = np.asarray(actors_valid_mask, dtype=bool)
+        if vm.ndim == 1:
+            vm = vm[None, :]
+        vis = vm.copy()
+        max_gap = max(0, int(max_gap_frames))
+        b_pad = max(0, int(boundary_pad_frames))
+        for ai in range(n_actors):
+            nz = np.flatnonzero(vm[ai])
+            if nz.size == 0:
+                continue
+            first_v, last_v = int(nz[0]), int(nz[-1])
+            if first_v > 0 and first_v <= b_pad:
+                vis[ai, :first_v] = True
+            if last_v < t_len - 1 and (t_len - 1 - last_v) <= b_pad:
+                vis[ai, last_v + 1 :] = True
+            if nz.size >= 2 and max_gap > 0:
+                for k in range(nz.size - 1):
+                    a_idx, b_idx = int(nz[k]), int(nz[k + 1])
+                    if 0 < (b_idx - a_idx - 1) <= max_gap:
+                        vis[ai, a_idx + 1 : b_idx] = True
+        has_vis = vis.any(axis=0)
+        masked_min_z = np.where(vis, min_z, np.inf)
+        frame_min = np.where(has_vis, masked_min_z.min(axis=0), min_z.min(axis=0))
+    else:
+        frame_min = min_z.min(axis=0)
+
+    dip = np.minimum(0.0, frame_min)
+    if dip.size > 0 and float(dip.min()) < float(dip_thresh):
+        return (-dip).astype(np.float32)
+    return np.zeros((t_len,), dtype=np.float32)
+
+
+def sanitize_actor_world_trajectory(
+    tr_w: np.ndarray,
+    valid_mask: Optional[np.ndarray] = None,
+    max_step_m: float = 0.25,
+    smooth_win: int = 5,
+) -> np.ndarray:
+    """Suppress single-frame depth/cut explosions in an actor's shared-world root trajectory.
+
+    Replaces invalid or extreme-jump outlier frames (> max_step_m from both neighbors or
+    isolated spikes) via linear interpolation from surrounding inlier anchors, while preserving
+    legitimate fast motion and smooth walking trajectories.
+    """
+    tr = np.asarray(tr_w, dtype=np.float64).copy()
+    if tr.ndim != 2 or tr.shape[1] != 3:
+        raise ValueError(f"Expected tr_w shape (T, 3), got {tr.shape}")
+    T = tr.shape[0]
+    if T < 3:
+        return tr
+
+    vm = np.ones((T,), dtype=bool) if valid_mask is None else np.asarray(valid_mask, dtype=bool).ravel()[:T]
+    keep = vm.copy()
+    if keep.sum() < 2:
+        return tr
+
+    # Identify isolated outlier spikes relative to local median trajectory
+    rad = max(1, int(smooth_win) // 2)
+    valid_idx = np.flatnonzero(keep)
+    # Build clean reference over valid frames first
+    ref = np.empty_like(tr)
+    for axis in range(3):
+        ref[:, axis] = np.interp(np.arange(T), valid_idx, tr[valid_idx, axis])
+
+    # Local median filter over ref to detect transient spikes without erasing step cuts
+    med = np.empty_like(ref)
+    for t in range(T):
+        lo = max(0, t - rad)
+        hi = min(T, t + rad + 1)
+        med[t] = np.median(ref[lo:hi], axis=0)
+
+    dev = np.linalg.norm(tr - med, axis=-1)
+    # Also flag frames that jump > max_step_m on BOTH sides (1-frame impulse)
+    step_prev = np.zeros(T, dtype=np.float64)
+    step_next = np.zeros(T, dtype=np.float64)
+    step_prev[1:] = np.linalg.norm(tr[1:] - tr[:-1], axis=-1)
+    step_next[:-1] = step_prev[1:]
+    is_spike = (dev > float(max_step_m)) | ((step_prev > float(max_step_m)) & (step_next > float(max_step_m)))
+    keep = keep & (~is_spike)
+
+    anchors = np.flatnonzero(keep)
+    if anchors.size < 2:
+        return tr
+    out = np.empty_like(tr)
+    for axis in range(3):
+        out[:, axis] = np.interp(np.arange(T), anchors, tr[anchors, axis])
+    return out
+
+
+def compute_actor_ground_anchor_z(
+    actors_verts: np.ndarray,
+    actors_valid_mask: Optional[np.ndarray] = None,
+    *,
+    foot_vis_mask: Optional[np.ndarray] = None,
+    allow_airborne: bool = True,
+    max_float_m: float = 0.08,
+    smooth_sigma: float = 4.0,
+) -> np.ndarray:
+    """Compute per-actor vertical ground-anchoring shift (N, T) to suppress false floating.
+
+    - Always clamps negative dips (< 0) up to Z=0 per actor.
+    - When an actor has no visible feet (close-up / waist-up shot, ``foot_vis_mask[ai, t] == False``)
+      or ``allow_airborne == False``, smoothly pulls excessive floating (min_z > max_float_m, or > 0
+      when allow_airborne is False) back toward Z=0 so actors do not hover like wire-fu.
+    - Preserves real full-body jumps when ``allow_airborne=True`` and feet ARE visible.
+    Returns ``dz`` (N, T) to ADD to actor vertices/joints Z.
+    """
+    av = np.asarray(actors_verts, dtype=np.float32)
+    if av.ndim != 4:
+        raise ValueError(f"Expected actors_verts shape (N, T, V, 3), got {av.shape}")
+    n_actors, t_len = av.shape[0], av.shape[1]
+    min_z = av[..., 2].min(axis=2).astype(np.float64)  # (N, T)
+    dz = np.zeros((n_actors, t_len), dtype=np.float64)
+
+    for ai in range(n_actors):
+        mz = min_z[ai]
+        if not allow_airborne:
+            # Grounded mode: anchor every frame smoothly to Z=0
+            target_shift = -mz
+        else:
+            # Airborne allowed: only pull down when feet are unobservable (close-up) OR
+            # when floating is implausibly sustained (> max_float_m for > 0.4s)
+            if foot_vis_mask is not None:
+                fvis = np.asarray(foot_vis_mask[ai], dtype=bool)[:t_len]
+                # Where feet are NOT visible in 2D, any height > 0 is monocular depth ambiguity -> ground it
+                no_foot_pull = np.where(~fvis, -np.maximum(0.0, mz), 0.0)
+            else:
+                no_foot_pull = np.zeros(t_len, dtype=np.float64)
+            # Even with foot_vis=True, sustained hovering > max_float_m (> 12 consecutive frames)
+            # is monocular floor drift rather than a brief jump; cap excess smoothly.
+            high_mask = mz > float(max_float_m)
+            sustained = np.zeros(t_len, dtype=bool)
+            start = None
+            for f in range(t_len):
+                if high_mask[f] and start is None:
+                    start = f
+                elif (not high_mask[f]) and start is not None:
+                    if f - start >= 15:
+                        sustained[start:f] = True
+                    start = None
+            if start is not None and (t_len - start) >= 15:
+                sustained[start:t_len] = True
+            sustained_pull = np.where(sustained, -(mz - float(max_float_m)), 0.0)
+            target_shift = np.minimum(no_foot_pull, sustained_pull)
+
+        # Smooth negative shifts (pull-downs) to prevent abrupt vertical snaps
+        if t_len > 3 and smooth_sigma > 0.0:
+            rad = max(1, int(math.ceil(3.0 * smooth_sigma)))
+            xs = np.arange(-rad, rad + 1, dtype=np.float64)
+            ker = np.exp(-0.5 * (xs / smooth_sigma) ** 2)
+            ker /= ker.sum()
+            padded = np.pad(target_shift, rad, mode="edge")
+            target_shift = np.convolve(padded, ker, mode="valid")
+
+        # Hard guarantee: after applying shift, never let any frame dip below Z=0
+        post_z = mz + target_shift
+        dip_fix = np.maximum(0.0, -post_z)
+        dz[ai] = target_shift + dip_fix
+
+    return dz.astype(np.float32)
+
+
+def _run_multi_person_pipeline(
+    *,
+    args: argparse.Namespace,
+    raw_pt: dict,
+    actors_meta: List[dict],
+    primary_idx: int,
+    K_np: np.ndarray,
+    T: int,
+    frames_bgr: list,
+    W_vid: int,
+    H_vid: int,
+    res_w: int,
+    res_h: int,
+    fps: float,
+    allow_airborne: bool,
+    smplx_path: str,
+    device,
+    dtype,
+    t0_all: float,
+) -> None:
+    """Shared-world N-person Stage 1–5 pipeline (exact camera & floor consistency across all actors)."""
+    import cv2
+    import torch
+    import torch.nn.functional as F
+    import roma
+    import anny
+
+    n_actors = len(actors_meta)
+    print(
+        f"\n================ [MULTI-PERSON MODE] {n_actors} actors (primary=a{primary_idx}) in ONE shared world =================",
+        flush=True,
+    )
+
+    # -----------------------------------------------------------------------
+    # Stage 1 (Multi-Person): Track-Locked RTMPose-WholeBody 133-kpt per actor
+    # -----------------------------------------------------------------------
+    print("\n================ [STAGE 1/5] Multi-Person Track-Locked RTMPose-WholeBody =================", flush=True)
+    t_rtm = time.time()
+    track_bboxes = np.stack(
+        [
+            a["bbx_xyxy"][:T]
+            if a["bbx_xyxy"] is not None
+            else np.tile(np.array([0.0, 0.0, float(W_vid), float(H_vid)], dtype=np.float32), (T, 1))
+            for a in actors_meta
+        ],
+        axis=0,
+    )  # (N, T, 4)
+    track_valid = np.stack([a["valid_mask"][:T] for a in actors_meta], axis=0)  # (N, T)
+
+    kpts_2d_raw_all = None
+    kpts_sc_raw_all = None
+    if args.rtmpose_cache and os.path.isfile(args.rtmpose_cache):
+        cached = np.load(args.rtmpose_cache)
+        if (
+            "actors_kpts_2d" in cached
+            and cached["actors_kpts_2d"].shape[0] == n_actors
+            and cached["actors_kpts_2d"].shape[1] >= T
+        ):
+            print(f"[RTMPose] Loading cached {n_actors}-actor 2D keypoints from {args.rtmpose_cache}", flush=True)
+            kpts_2d_raw_all = cached["actors_kpts_2d"][:, :T].astype(np.float32)
+            kpts_sc_raw_all = cached["actors_kpts_sc"][:, :T].astype(np.float32)
+
+    if kpts_2d_raw_all is None:
+        from rtmlib import Wholebody
+
+        try:
+            wholebody = Wholebody(
+                to_openpose=False,
+                mode="performance",
+                backend="onnxruntime",
+                device="cuda" if torch.cuda.is_available() else "cpu",
+            )
+        except Exception as e:
+            print(f"[RTMPose] CUDA init fallback to CPU ({e})", flush=True)
+            wholebody = Wholebody(to_openpose=False, mode="performance", backend="onnxruntime", device="cpu")
+
+        kpts_2d_raw_all = np.zeros((n_actors, T, 133, 2), dtype=np.float32)
+        kpts_sc_raw_all = np.zeros((n_actors, T, 133), dtype=np.float32)
+        for t in range(T):
+            pts, scs = wholebody(frames_bgr[t])
+            assign = match_rtmpose_detections_to_tracks(
+                pts,
+                scs,
+                track_bboxes[:, t, :],
+                W_vid,
+                H_vid,
+                valid_mask=track_valid[:, t],
+            )
+            for ai, di in enumerate(assign):
+                if di is not None:
+                    kpts_2d_raw_all[ai, t] = pts[di]
+                    kpts_sc_raw_all[ai, t] = scs[di]
+            if (t + 1) % 60 == 0 or (t + 1) == T:
+                print(
+                    f"[RTMPose-Multi] {t + 1}/{T} ({(t + 1) / max(1e-3, time.time() - t_rtm):.1f} fps) | "
+                    + " ".join(f"a{ai}_sc={kpts_sc_raw_all[ai, : t + 1, :15].mean():.2f}" for ai in range(n_actors)),
+                    flush=True,
+                )
+        if args.rtmpose_cache:
+            os.makedirs(os.path.dirname(os.path.abspath(args.rtmpose_cache)), exist_ok=True)
+            np.savez_compressed(
+                args.rtmpose_cache,
+                kpts_2d=kpts_2d_raw_all[primary_idx],
+                kpts_sc=kpts_sc_raw_all[primary_idx],
+                actors_kpts_2d=kpts_2d_raw_all,
+                actors_kpts_sc=kpts_sc_raw_all,
+            )
+        del wholebody
+        gc.collect()
+
+    kpts_2d_clean_all = []
+    kpts_w_all = []
+    for ai in range(n_actors):
+        c2d, kw, gc_cnt, s90, s85 = calibrate_and_clean_keypoints_2d(
+            kpts_2d_raw=kpts_2d_raw_all[ai],
+            kpts_sc_raw=kpts_sc_raw_all[ai],
+            h_vid=H_vid,
+            fps=fps,
+            foot_start_frame_env=str(args.foot_start_frame),
+        )
+        # Zero 2D weights on occluded/absent frames where YOLO track was missing
+        kw[~track_valid[ai]] = 0.0
+        kpts_2d_clean_all.append(c2d)
+        kpts_w_all.append(kw)
+        print(
+            f"[Stage 1][a{ai}] SimCC S90_body={s90:.2f}, S85_hand={s85:.2f} | "
+            f"valid_frames={int(track_valid[ai].sum())}/{T} | gated={gc_cnt}",
+            flush=True,
+        )
+
+    # -----------------------------------------------------------------------
+    # Stage 2 & 3 (Multi-Person): Shared World Frame + Per-Actor Optimization
+    # -----------------------------------------------------------------------
+    print(
+        "\n================ [STAGE 2-3/5] Shared-World Multi-Person Joint Optimization + Swing-Twist =================",
+        flush=True,
+    )
+    t_opt = time.time()
+    K_t = torch.from_numpy(K_np).to(device=device, dtype=dtype)
+
+    smplx_raw = np.load(smplx_path, allow_pickle=True)
+    v_template = torch.from_numpy(np.asarray(smplx_raw["v_template"], dtype=np.float32)).to(device)
+    shapedirs = torch.from_numpy(np.asarray(smplx_raw["shapedirs"][:, :, :10], dtype=np.float32)).to(device)
+    posedirs = torch.from_numpy(np.asarray(smplx_raw["posedirs"], dtype=np.float32).reshape(-1, 486)).to(device)
+    J_reg = torch.from_numpy(np.asarray(smplx_raw["J_regressor"], dtype=np.float32)).to(device)
+    weights_s = torch.from_numpy(np.asarray(smplx_raw["weights"], dtype=np.float32)).to(device)
+    parents = np.asarray(smplx_raw["kintree_table"][0], dtype=np.int64)
+    hands_meanl = torch.from_numpy(np.asarray(smplx_raw["hands_meanl"], dtype=np.float32).reshape(45)).to(device)
+    hands_meanr = torch.from_numpy(np.asarray(smplx_raw["hands_meanr"], dtype=np.float32).reshape(45)).to(device)
+    hands_compl_10 = torch.from_numpy(np.asarray(smplx_raw["hands_componentsl"][:10, :], dtype=np.float32)).to(device)
+    hands_compr_10 = torch.from_numpy(np.asarray(smplx_raw["hands_componentsr"][:10, :], dtype=np.float32)).to(device)
+
+    def _build_actor_body(globp_a: dict):
+        betas_init_np = globp_a["betas"][:T, :10].float().numpy().mean(axis=0).astype(np.float32)
+        betas_scaled = torch.from_numpy(betas_init_np * 0.45).to(device=device, dtype=dtype)
+        v_shaped = v_template + torch.einsum("vck,k->vc", shapedirs, betas_scaled)
+        J_rest = J_reg @ v_shaped
+        J0_np = J_rest[0].detach().cpu().numpy().astype(np.float64)
+        dJ = [None] * 55
+        for j in range(1, 55):
+            p = int(parents[j])
+            dJ[j] = (J_rest[j] - J_rest[p]).view(1, 3, 1)
+        sole_off = torch.stack([v_shaped[vid] - J_rest[jp] for vid, jp in zip(SOLE_VERTS, SOLE_PARENTS)], dim=0)
+        tip_off = torch.stack([v_shaped[vid] - J_rest[jp] for vid, jp in zip(TIP_VERTS, TIP_DIPS)], dim=0)
+        face_off = torch.stack(
+            [
+                v_shaped[9008] - J_rest[15],
+                J_rest[23] - J_rest[15],
+                J_rest[24] - J_rest[15],
+                v_shaped[243] - J_rest[15],
+                v_shaped[989] - J_rest[15],
+            ],
+            dim=0,
+        )
+
+        def fk_fn(Rg_w, Rb_21, z_L, z_R, tr_w):
+            hand_l_rv = (0.22 * hands_meanl[None, :] + z_L @ hands_compl_10).reshape(T, 15, 3)
+            hand_r_rv = (0.22 * hands_meanr[None, :] + z_R @ hands_compr_10).reshape(T, 15, 3)
+            R_hl = roma.rotvec_to_rotmat(hand_l_rv)
+            R_hr = roma.rotvec_to_rotmat(hand_r_rv)
+            eye_j = torch.eye(3, device=device, dtype=dtype).view(1, 3, 3).expand(T, 3, 3)
+            G_rot = [None] * 55
+            G_pos = [None] * 55
+            G_rot[0] = Rg_w
+            G_pos[0] = J_rest[0].view(1, 3).expand(T, 3)
+            for j in range(1, 55):
+                p = int(parents[j])
+                if 1 <= j <= 21:
+                    Rj = Rb_21[:, j - 1]
+                elif 22 <= j <= 24:
+                    Rj = eye_j
+                elif 25 <= j <= 39:
+                    Rj = R_hl[:, j - 25]
+                else:
+                    Rj = R_hr[:, j - 40]
+                G_rot[j] = G_rot[p] @ Rj
+                G_pos[j] = G_pos[p] + (G_rot[p] @ dJ[j]).squeeze(-1)
+            J55 = torch.stack(G_pos, dim=1) + tr_w[:, None, :]
+            sole_6 = torch.stack(
+                [G_pos[jp] + (G_rot[jp] @ sole_off[i].view(1, 3, 1)).squeeze(-1) + tr_w for i, jp in enumerate(SOLE_PARENTS)],
+                dim=1,
+            )
+            tips_10 = torch.stack(
+                [G_pos[jp] + (G_rot[jp] @ tip_off[i].view(1, 3, 1)).squeeze(-1) + tr_w for i, jp in enumerate(TIP_DIPS)],
+                dim=1,
+            )
+            face_5 = J55[:, 15:16, :] + torch.einsum("tab,kb->tka", G_rot[15], face_off)
+            return J55, sole_6, tips_10, face_5, R_hl, R_hr
+
+        return v_shaped, J_rest, J0_np, dJ, fk_fn
+
+    actor_bodies = [_build_actor_body(a["globp"]) for a in actors_meta]
+
+    # 1. Anchor shared world frame + shared camera extrinsics on primary actor
+    pa = actors_meta[primary_idx]
+    _, _, J0_p, _, fk_p = actor_bodies[primary_idx]
+    R_go_gl_p = roma.rotvec_to_rotmat(pa["globp"]["global_orient"][:T].float()).numpy().astype(np.float64)
+    R_go_in_p = roma.rotvec_to_rotmat(pa["incam"]["global_orient"][:T].float()).numpy().astype(np.float64)
+    tr_gl_p = pa["globp"]["transl"][:T].float().numpy().astype(np.float64)
+    tr_in_p = pa["incam"]["transl"][:T].float().numpy().astype(np.float64)
+    R_bp_0_p = roma.rotvec_to_rotmat(pa["globp"]["body_pose"][:T, :63].float().reshape(T, 21, 3).to(device=device, dtype=dtype))
+
+    R_go_W_raw_p, tr_W_raw_p, R_c_W_raw, t_c_W_raw, _, psi0 = decompose_gvhmr_world_and_extrinsics(
+        R_go_gl_p, tr_gl_p, R_go_in_p, tr_in_p, J0_p, z_shift_t=None
+    )
+
+    # Evaluate raw world soles across ALL actors in this shared world to compute ONE shared floor z0
+    z_zero = torch.zeros((T, 10), device=device, dtype=dtype)
+    all_raw_sole_z = []
+    per_actor_raw_R_go_in = []
+    per_actor_raw_tr_in = []
+    per_actor_R_bp0 = []
+    for ai, a in enumerate(actors_meta):
+        _, _, J0_a, _, fk_a = actor_bodies[ai]
+        R_in_a = roma.rotvec_to_rotmat(a["incam"]["global_orient"][:T].float()).numpy().astype(np.float64)
+        tr_in_a = a["incam"]["transl"][:T].float().numpy().astype(np.float64)
+        R_bp_a = roma.rotvec_to_rotmat(a["globp"]["body_pose"][:T, :63].float().reshape(T, 21, 3).to(device=device, dtype=dtype))
+        per_actor_raw_R_go_in.append(R_in_a)
+        per_actor_raw_tr_in.append(tr_in_a)
+        per_actor_R_bp0.append(R_bp_a)
+        if ai == primary_idx:
+            R_w_a, tr_w_a = R_go_W_raw_p, tr_W_raw_p
+        else:
+            R_w_a, tr_w_a = align_actor_incam_to_shared_world(R_in_a, tr_in_a, J0_a, R_c_W_raw, t_c_W_raw)
+        with torch.no_grad():
+            _, sole_a, _, _, _, _ = fk_a(
+                torch.from_numpy(R_w_a.astype(np.float32)).to(device),
+                R_bp_a,
+                z_zero,
+                z_zero,
+                torch.from_numpy(tr_w_a.astype(np.float32)).to(device),
+            )
+            sole_a_np = sole_a.cpu().numpy()
+        vm_a = track_valid[ai]
+        all_raw_sole_z.append(sole_a_np[vm_a, :, 2].min(axis=1) if vm_a.any() else sole_a_np[:, :, 2].min(axis=1))
+
+    z0_shared = float(np.percentile(np.concatenate(all_raw_sole_z, axis=0), 5.0))
+    z_total_t = np.full((T,), z0_shared, dtype=np.float64)
+    _, _, R_c_from_W0, t_c_from_W0, _, _ = decompose_gvhmr_world_and_extrinsics(
+        R_go_gl_p, tr_gl_p, R_go_in_p, tr_in_p, J0_p, z_shift_t=z_total_t
+    )
+    print(f"[SharedWorld] psi0={math.degrees(psi0):.2f} deg, shared floor z0={z0_shared:.4f}m across {n_actors} actors", flush=True)
+
+    cut_windows = detect_camera_cuts(t_c_from_W0, str(args.camera_cut_window))
+    print(f"[CameraSmooth] Detected cut_windows={cut_windows} (env={args.camera_cut_window})", flush=True)
+    R_cw_sm_np, t_cw_sm_np = smooth_camera_extrinsics(R_c_from_W0, t_c_from_W0, cut_windows=cut_windows)
+    R_cw_t = torch.from_numpy(R_cw_sm_np).to(device=device, dtype=dtype)
+    t_cw_base_t = torch.from_numpy(t_cw_sm_np).to(device=device, dtype=dtype)
+
+    # Optimize primary actor first (refining shared cam_t_delta), then freeze t_cw_opt for all secondary actors
+    opt_order = [primary_idx] + [i for i in range(n_actors) if i != primary_idx]
+    s_fps = 30.0 / max(12.0, fps)
+    s_fps2 = s_fps * s_fps
+    img_scale = float(H_vid)
+
+    BODY_COCO = [5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+    BODY_SMPL = [16, 17, 18, 19, 20, 21, 1, 2, 4, 5]
+    BODY_J_W = torch.tensor([1.2, 1.2, 1.6, 1.6, 2.2, 2.2, 1.0, 1.0, 1.3, 1.3], device=device, dtype=dtype)
+    ANK_COCO = [15, 16]
+    ANK_SMPL = [7, 8]
+    FACE_5_W = torch.tensor([1.0, 1.0, 1.0, 0.8, 0.8], device=device, dtype=dtype)
+    hand_is_distal_t = torch.tensor(HAND_J_IS_DISTAL_LIST, device=device, dtype=dtype)
+    B_L_IDX = [18, 20, 25, 28, 34, 31, 26, 29, 35, 32, 37, 38]
+    B_R_IDX = [19, 21, 40, 43, 49, 46, 41, 44, 50, 47, 52, 53]
+    R_ARM_HAND_ONE = torch.tensor(
+        [0.036, 0.024, 0.016, 0.016, 0.015, 0.014, 0.014, 0.014, 0.013, 0.013, 0.015, 0.013, 0.034, 0.030, 0.026, 0.038],
+        device=device,
+        dtype=dtype,
+    )
+    R_HAND_ONLY = R_ARM_HAND_ONE[1:12]
+    R_PAIR_HH = R_HAND_ONLY[:, None] + R_HAND_ONLY[None, :]
+    R_TORSO_LAT = torch.tensor([0.145, 0.132, 0.142, 0.150, 0.138, 0.136, 0.146], device=device, dtype=dtype)
+    R_TORSO_AP = torch.tensor([0.105, 0.095, 0.108, 0.118, 0.100, 0.102, 0.114], device=device, dtype=dtype)
+    R_TORSO_UP = torch.tensor([0.095, 0.090, 0.095, 0.100, 0.088, 0.090, 0.095], device=device, dtype=dtype)
+    TORSO_ANT_OFF = torch.tensor([0.010, 0.025, 0.032, 0.030, 0.018, 0.028, 0.032], device=device, dtype=dtype)
+    R_OTHER_CAPS = torch.tensor([0.068, 0.098, 0.090, 0.090, 0.095, 0.095, 0.086, 0.086, 0.074, 0.074], device=device, dtype=dtype)
+    R_ARM_BOTH = torch.cat([R_ARM_HAND_ONE, R_ARM_HAND_ONE], dim=0)
+    R_PAIR_OTHER = R_ARM_BOTH[:, None] + R_OTHER_CAPS[None, :]
+    n_arm_1 = R_ARM_HAND_ONE.shape[0]
+    other_pair_mask = torch.ones((2 * n_arm_1, R_OTHER_CAPS.shape[0]), device=device, dtype=dtype)
+    other_pair_mask[15, [0, 1, 2]] = 0.0
+    other_pair_mask[n_arm_1 + 15, [0, 1, 3]] = 0.0
+    other_pair_mask[0, 2] = 0.40
+    other_pair_mask[n_arm_1 + 0, 3] = 0.40
+    torso_pair_mask = torch.ones((2 * n_arm_1, R_TORSO_LAT.shape[0]), device=device, dtype=dtype)
+    torso_pair_mask[15, [3, 6]] = 0.25
+    torso_pair_mask[n_arm_1 + 15, [3, 6]] = 0.25
+    om_thresh_22 = torch.full((1, 22), 0.38 * s_fps, device=device, dtype=dtype)
+    om_thresh_22[:, [18, 19, 20, 21]] = 0.62 * s_fps
+    om_thresh_22[:, [12, 15]] = 0.16 * s_fps
+    al_thresh_22 = torch.full((1, 22), 0.32 * s_fps2, device=device, dtype=dtype)
+    al_thresh_22[:, [18, 19, 20, 21]] = 0.55 * s_fps2
+    al_thresh_22[:, [12, 15]] = 0.12 * s_fps2
+    jd2_thresh_22 = torch.full((1, 22), 0.040 * s_fps2, device=device, dtype=dtype)
+    jd2_thresh_22[:, [18, 19, 20, 21]] = 0.105 * s_fps2
+    jd2_thresh_22[:, [12, 15]] = 0.025 * s_fps2
+    cam_d2_gate = torch.ones((max(1, T - 2), 1), device=device, dtype=dtype)
+    for ca, cb in cut_windows:
+        cam_d2_gate[max(0, ca - 2) : min(max(1, T - 2), cb + 2), :] = 0.02
+
+    def gm_loss(err_2d: torch.Tensor, sigma: float) -> torch.Tensor:
+        r2 = (err_2d**2).sum(dim=-1) / (sigma * sigma)
+        return r2 / (1.0 + r2)
+
+    def project_world(pts_w: torch.Tensor, t_cw_cur: torch.Tensor):
+        pts_cam = torch.einsum("tab,tnb->tna", R_cw_t, pts_w) + t_cw_cur[:, None, :]
+        proj = torch.einsum("tab,tnb->tna", K_t, pts_cam)
+        uv = proj[:, :, :2] / proj[:, :, 2:3].clamp_min(0.25)
+        return uv, pts_cam[:, :, 2]
+
+    def charbonnier_norm(x: torch.Tensor, eps: float) -> torch.Tensor:
+        return torch.sqrt((x**2).sum(dim=-1) + eps * eps) - eps
+
+    def softmin_z(z: torch.Tensor, tau: float = 0.005) -> torch.Tensor:
+        return -tau * torch.logsumexp(-z / tau, dim=-1)
+
+    t_cw_shared_opt_t = t_cw_base_t.clone()
+    s3_results: List[Optional[dict]] = [None] * n_actors
+
+    for ai in opt_order:
+        is_primary = ai == primary_idx
+        v_shaped_a, J_rest_a, J0_a, dJ_a, fk_a = actor_bodies[ai]
+        R_go_W0_a, tr_W_init_a = align_actor_incam_to_shared_world(
+            per_actor_raw_R_go_in[ai], per_actor_raw_tr_in[ai], J0_a, R_c_from_W0, t_c_from_W0
+        )
+        if not is_primary:
+            tr_W_init_a = sanitize_actor_world_trajectory(
+                tr_W_init_a, valid_mask=track_valid[ai], max_step_m=0.25, smooth_win=5
+            )
+        R_bp_0_a = per_actor_R_bp0[ai]
+
+        with torch.no_grad():
+            J55_0_a, sole_0_a, _, _, _, _ = fk_a(
+                torch.from_numpy(R_go_W0_a.astype(np.float32)).to(device),
+                R_bp_0_a,
+                z_zero,
+                z_zero,
+                torch.from_numpy(tr_W_init_a.astype(np.float32)).to(device),
+            )
+            sole_init_np = sole_0_a.cpu().numpy()
+
+        sole_z0 = sole_init_np[:, :, 2]
+        sole_v0 = np.linalg.norm(np.diff(sole_init_np, axis=0, prepend=sole_init_np[:1]), axis=-1)
+        c_tk_raw = sigmoid_np((0.035 - sole_z0) / 0.010) * sigmoid_np((0.014 - sole_v0) / 0.004)
+        c_tk_np = np.stack([medfilt_1d_np(c_tk_raw[:, k], kernel_size=5) for k in range(6)], axis=1).astype(np.float32)
+        c_tk_t = torch.from_numpy(c_tk_np).to(device=device, dtype=dtype)
+        c_pair_t = torch.sqrt((c_tk_t[:-1] * c_tk_t[1:]).clamp_min(1e-8))
+        min_sole_z0 = sole_z0.min(axis=1)
+        c2d_a = kpts_2d_clean_all[ai]
+        kw_a = kpts_w_all[ai]
+        foot_vis_np_a = (kw_a[:T, 15:23].max(axis=1) > 0.25) & track_valid[ai]
+        stance_w_np = (
+            np.where(
+                foot_vis_np_a,
+                sigmoid_np((0.085 - min_sole_z0) / 0.015),
+                np.maximum(0.65, sigmoid_np((0.085 - min_sole_z0) / 0.015)),
+            ).astype(np.float32)
+            if allow_airborne
+            else np.ones((T,), dtype=np.float32)
+        )
+        stance_w_t = torch.from_numpy(stance_w_np).to(device=device, dtype=dtype)
+        u_L_palm = 0.5 * (c2d_a[:T, 91] + c2d_a[:T, 100])
+        u_R_palm = 0.5 * (c2d_a[:T, 112] + c2d_a[:T, 121])
+        sh_w_2d = np.maximum(np.linalg.norm(c2d_a[:T, 5] - c2d_a[:T, 6], axis=-1), 20.0)
+        d2d_norm_sm = savgol_1d_np(np.linalg.norm(u_L_palm - u_R_palm, axis=-1) / sh_w_2d, window_length=11, polyorder=3)
+        g_inter_np = (sigmoid_np((0.44 - d2d_norm_sm) / 0.06) * track_valid[ai].astype(np.float32)).astype(np.float32)
+        g_inter_t = torch.from_numpy(g_inter_np).to(device=device, dtype=dtype)
+
+        kpts_2d_t = torch.from_numpy(c2d_a[:T]).to(device=device, dtype=dtype)
+        kpts_w_t = torch.from_numpy(kw_a[:T]).to(device=device, dtype=dtype)
+
+        with torch.no_grad():
+            J_raw_d2 = torch.linalg.norm(J55_0_a[2:, :22] - 2.0 * J55_0_a[1:-1, :22] + J55_0_a[:-2, :22], dim=-1) * 1000.0
+            arm_bad = torch.zeros(T, device=device, dtype=dtype)
+            if T > 2:
+                arm_bad[1:-1] = (J_raw_d2[:, [18, 19, 20, 21]].max(dim=-1).values > 45.0 * s_fps2).float()
+                arm_bad = F.max_pool1d(arm_bad.view(1, 1, T), kernel_size=7, stride=1, padding=3).view(T)
+
+        R_go_W_init = torch.from_numpy(R_go_W0_a.astype(np.float32)).to(device)
+        go_w_6d = R_go_W_init[:, :, :2].reshape(T, 6).clone().requires_grad_(True)
+        bp_6d = R_bp_0_a[:, :, :, :2].reshape(T, 21, 6).clone().requires_grad_(True)
+        tr_w_var = torch.from_numpy(tr_W_init_a.astype(np.float32)).to(device).clone().requires_grad_(True)
+        z_L_var = torch.zeros((T, 10), device=device, dtype=dtype, requires_grad=True)
+        z_R_var = torch.zeros((T, 10), device=device, dtype=dtype, requires_grad=True)
+        cam_t_delta = torch.zeros((T, 3), device=device, dtype=dtype, requires_grad=is_primary)
+
+        R_go_ref = R_go_W_init.detach()
+        R_bp_ref = R_bp_0_a.detach()
+
+        prior_w_bp = torch.full((T, 21), 0.025, device=device, dtype=dtype)
+        foot_vis_t = kpts_w_t[:, 15:23].max(dim=-1).values.clamp(0.0, 1.0)
+        leg_prior_t = 0.08 - 0.055 * foot_vis_t
+        for leg_j in [0, 1, 3, 4, 6, 7]:
+            prior_w_bp[:, leg_j] = leg_prior_t
+        for arm_j in [15, 16, 17, 18, 19, 20]:
+            prior_w_bp[:, arm_j] = 0.004 * (1.0 - arm_bad)
+        prior_w_bp[:, [11, 14]] = 0.045
+        prior_w_bp[:, [12, 13]] = 0.055
+
+        obs_face5_xy = kpts_2d_t[:, :5, :]
+        obs_face5_w = kpts_w_t[:, :5] * FACE_5_W[None, :]
+        face5_rel_gate = ((kpts_w_t[:, :5] > 0.35).sum(dim=1) >= 3).float()
+        obs_body_xy = kpts_2d_t[:, BODY_COCO, :]
+        obs_body_w = kpts_w_t[:, BODY_COCO] * BODY_J_W[None, :]
+        obs_ank_xy = kpts_2d_t[:, ANK_COCO, :]
+        obs_ank_w = kpts_w_t[:, ANK_COCO] * 1.4
+        obs_sole_xy = kpts_2d_t[:, SOLE_COCO, :]
+        obs_sole_w = kpts_w_t[:, SOLE_COCO] * 1.1
+        obs_hand_j_xy = kpts_2d_t[:, HAND_J_COCO, :]
+        obs_hand_j_w_eff = kpts_w_t[:, HAND_J_COCO] * (1.0 - 0.55 * g_inter_t[:, None] * hand_is_distal_t[None, :])
+        obs_tip_xy = kpts_2d_t[:, TIP_COCO, :]
+        obs_tip_w_eff = kpts_w_t[:, TIP_COCO] * (1.0 - 0.55 * g_inter_t[:, None])
+
+        param_groups = [
+            {"params": [go_w_6d, bp_6d], "lr": 0.022},
+            {"params": [tr_w_var], "lr": 0.008},
+            {"params": [z_L_var, z_R_var], "lr": 0.035},
+        ]
+        if is_primary:
+            param_groups.append({"params": [cam_t_delta], "lr": 0.004})
+        optimizer = torch.optim.Adam(param_groups)
+        N_STEPS_S2 = 420
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=N_STEPS_S2, eta_min=0.0008)
+
+        for step in range(N_STEPS_S2):
+            optimizer.zero_grad(set_to_none=True)
+            Rg_w = roma.special_gramschmidt(go_w_6d.reshape(T, 3, 2))
+            Rb_21 = roma.special_gramschmidt(bp_6d.reshape(T, 21, 3, 2))
+            t_cw_cur = (t_cw_base_t + cam_t_delta) if is_primary else t_cw_shared_opt_t
+
+            J55, sole_6, tips_10, face_5, _, _ = fk_a(Rg_w, Rb_21, z_L_var, z_R_var, tr_w_var)
+
+            uv_body, _ = project_world(J55[:, BODY_SMPL, :], t_cw_cur)
+            loss_2d_body = (gm_loss((uv_body - obs_body_xy) / img_scale, 0.022) * obs_body_w).mean()
+
+            uv_face5, _ = project_world(face_5, t_cw_cur)
+            loss_2d_face_abs = (gm_loss((uv_face5 - obs_face5_xy) / img_scale, 0.028) * obs_face5_w).mean()
+            w5_sum = obs_face5_w.sum(dim=1, keepdim=True).clamp_min(1e-4)
+            pred_f5_c = (uv_face5 * obs_face5_w[:, :, None]).sum(dim=1, keepdim=True) / w5_sum[:, :, None]
+            obs_f5_c = (obs_face5_xy * obs_face5_w[:, :, None]).sum(dim=1, keepdim=True) / w5_sum[:, :, None]
+            loss_2d_face_rel = (
+                gm_loss(((uv_face5 - pred_f5_c) - (obs_face5_xy - obs_f5_c)) / img_scale, 0.015)
+                * obs_face5_w
+                * face5_rel_gate[:, None]
+            ).mean()
+
+            uv_ank, _ = project_world(J55[:, ANK_SMPL, :], t_cw_cur)
+            uv_sole, _ = project_world(sole_6, t_cw_cur)
+            loss_2d_foot = (gm_loss((uv_ank - obs_ank_xy) / img_scale, 0.018) * obs_ank_w).mean() + (
+                gm_loss((uv_sole - obs_sole_xy) / img_scale, 0.018) * obs_sole_w
+            ).mean()
+
+            uv_hj, _ = project_world(J55[:, HAND_J_SMPLX, :], t_cw_cur)
+            uv_tips, _ = project_world(tips_10, t_cw_cur)
+            loss_2d_hand = (gm_loss((uv_hj - obs_hand_j_xy) / img_scale, 0.016) * obs_hand_j_w_eff).mean() + (
+                gm_loss((uv_tips - obs_tip_xy) / img_scale, 0.016) * obs_tip_w_eff
+            ).mean()
+
+            sole_z = sole_6[:, :, 2]
+            loss_pen = (F.relu(-sole_z) ** 2).mean()
+            loss_contact = (c_tk_t * (sole_z**2)).mean()
+            loss_stance = (stance_w_t * (softmin_z(sole_z, tau=0.005) ** 2)).mean()
+            loss_skate = (c_pair_t * ((sole_6[1:] - sole_6[:-1]) ** 2).sum(dim=-1)).mean()
+
+            palm_L = 0.5 * (J55[:, 20] + J55[:, 28])
+            palm_R = 0.5 * (J55[:, 21] + J55[:, 43])
+            _, z_palms = project_world(torch.stack([palm_L, palm_R], dim=1), t_cw_cur)
+            d_palm_3d = torch.linalg.norm(palm_L - palm_R, dim=-1)
+            dz_palm_cam = torch.abs(z_palms[:, 0] - z_palms[:, 1])
+            loss_touch = (g_inter_t * (F.relu(d_palm_3d - 0.042) ** 2 + 0.8 * (F.relu(dz_palm_cam - 0.028) ** 2))).mean()
+
+            n_L = torch.cross(J55[:, 31] - J55[:, 20], J55[:, 25] - J55[:, 20], dim=-1)
+            n_L = n_L / torch.linalg.norm(n_L, dim=-1, keepdim=True).clamp_min(1e-6)
+            n_R = torch.cross(J55[:, 40] - J55[:, 21], J55[:, 46] - J55[:, 21], dim=-1)
+            n_R = n_R / torch.linalg.norm(n_R, dim=-1, keepdim=True).clamp_min(1e-6)
+            dot_n = (n_L * n_R).sum(dim=-1).clamp(-1.0, 1.0)
+            loss_palm_par = (g_inter_t * (1.0 - dot_n**2)).mean()
+            fa_L_u = (J55[:, 20] - J55[:, 18]) / torch.linalg.norm(J55[:, 20] - J55[:, 18], dim=-1, keepdim=True).clamp_min(1e-6)
+            fa_R_u = (J55[:, 21] - J55[:, 19]) / torch.linalg.norm(J55[:, 21] - J55[:, 19], dim=-1, keepdim=True).clamp_min(1e-6)
+            upright_gate = ((fa_L_u[:, 2] > 0.25) & (fa_R_u[:, 2] > 0.25)).float()
+            loss_palm = loss_palm_par + (0.5 * g_inter_t * upright_gate * (F.relu(dot_n + 0.65) ** 2)).mean()
+
+            pca_w = 1.0 + 3.0 * g_inter_t
+            loss_hand_pca = (pca_w * ((z_L_var**2).mean(dim=-1) + (z_R_var**2).mean(dim=-1))).mean()
+            zL_d2 = z_L_var[2:] - 2.0 * z_L_var[1:-1] + z_L_var[:-2]
+            zR_d2 = z_R_var[2:] - 2.0 * z_R_var[1:-1] + z_R_var[:-2]
+            loss_hand_pca_sm = charbonnier_norm(zL_d2, 0.05 * s_fps2).mean() + charbonnier_norm(zR_d2, 0.05 * s_fps2).mean()
+
+            c_L_j = J55[:, B_L_IDX, :]
+            c_R_j = J55[:, B_R_IDX, :]
+            fa_L_pts = torch.stack(
+                [
+                    0.75 * J55[:, 18] + 0.25 * J55[:, 20],
+                    0.50 * J55[:, 18] + 0.50 * J55[:, 20],
+                    0.25 * J55[:, 18] + 0.75 * J55[:, 20],
+                    0.35 * J55[:, 16] + 0.65 * J55[:, 18],
+                ],
+                dim=1,
+            )
+            fa_R_pts = torch.stack(
+                [
+                    0.75 * J55[:, 19] + 0.25 * J55[:, 21],
+                    0.50 * J55[:, 19] + 0.50 * J55[:, 21],
+                    0.25 * J55[:, 19] + 0.75 * J55[:, 21],
+                    0.35 * J55[:, 17] + 0.65 * J55[:, 19],
+                ],
+                dim=1,
+            )
+            c_L = torch.cat([c_L_j, fa_L_pts], dim=1)
+            c_R = torch.cat([c_R_j, fa_R_pts], dim=1)
+            dist_hh = torch.linalg.norm(c_L_j[:, 1:12, None, :] - c_R_j[:, None, 1:12, :], dim=-1)
+            d_pen_hh = F.relu(R_PAIR_HH[None, :, :] - dist_hh)
+            pen_hh = d_pen_hh**2 + 0.03 * d_pen_hh
+
+            c_H = torch.cat([c_L, c_R], dim=1)
+            t_up = J55[:, 9] - J55[:, 0]
+            t_up = t_up / torch.linalg.norm(t_up, dim=-1, keepdim=True).clamp_min(1e-6)
+            t_lat = J55[:, 16] - J55[:, 17]
+            t_lat = t_lat - (t_lat * t_up).sum(dim=-1, keepdim=True) * t_up
+            t_lat = t_lat / torch.linalg.norm(t_lat, dim=-1, keepdim=True).clamp_min(1e-6)
+            t_ant = torch.cross(t_lat, t_up, dim=-1)
+            t_ant = t_ant / torch.linalg.norm(t_ant, dim=-1, keepdim=True).clamp_min(1e-6)
+            t_up_d, t_lat_d, t_ant_d = t_up.detach(), t_lat.detach(), t_ant.detach()
+            c_torso_raw = torch.stack(
+                [J55[:, 0], J55[:, 3], J55[:, 6], J55[:, 9], 0.5 * (J55[:, 0] + J55[:, 3]), 0.5 * (J55[:, 3] + J55[:, 6]), 0.5 * (J55[:, 6] + J55[:, 9])],
+                dim=1,
+            ).detach()
+            c_torso = c_torso_raw + TORSO_ANT_OFF[None, :, None] * t_ant_d[:, None, :]
+            rel_ht = c_H[:, :, None, :] - c_torso[:, None, :, :]
+            d_lat = (rel_ht * t_lat_d[:, None, None, :]).sum(dim=-1)
+            d_ap = (rel_ht * t_ant_d[:, None, None, :]).sum(dim=-1)
+            d_up = (rel_ht * t_up_d[:, None, None, :]).sum(dim=-1)
+            rx_ht = R_ARM_BOTH[None, :, None] + R_TORSO_LAT[None, None, :]
+            ry_ht = R_ARM_BOTH[None, :, None] + R_TORSO_AP[None, None, :]
+            rz_ht = R_ARM_BOTH[None, :, None] + R_TORSO_UP[None, None, :]
+            ell_ht = torch.sqrt((d_lat / rx_ht) ** 2 + (d_ap / ry_ht) ** 2 + (d_up / rz_ht) ** 2 + 1e-8)
+            d_pen_torso = F.relu(1.0 - ell_ht) * ry_ht
+            pen_torso = torso_pair_mask[None, :, :] * (d_pen_torso**2 + 0.04 * d_pen_torso)
+
+            c_other = torch.stack(
+                [
+                    J55[:, 12],
+                    J55[:, 15],
+                    0.55 * J55[:, 9] + 0.45 * J55[:, 16] + 0.025 * t_ant,
+                    0.55 * J55[:, 9] + 0.45 * J55[:, 17] + 0.025 * t_ant,
+                    J55[:, 1],
+                    J55[:, 2],
+                    0.75 * J55[:, 1] + 0.25 * J55[:, 4],
+                    0.75 * J55[:, 2] + 0.25 * J55[:, 5],
+                    0.45 * J55[:, 1] + 0.55 * J55[:, 4],
+                    0.45 * J55[:, 2] + 0.55 * J55[:, 5],
+                ],
+                dim=1,
+            ).detach()
+            dist_other = torch.linalg.norm(c_H[:, :, None, :] - c_other[:, None, :, :], dim=-1)
+            d_pen_other = F.relu(R_PAIR_OTHER[None, :, :] - dist_other)
+            pen_other = other_pair_mask[None, :, :] * (d_pen_other**2 + 0.035 * d_pen_other)
+            loss_sdf = pen_hh.sum(dim=(1, 2)).mean() + pen_torso.sum(dim=(1, 2)).mean() + pen_other.sum(dim=(1, 2)).mean()
+
+            R_all_22 = torch.cat([Rg_w[:, None, :, :], Rb_21], dim=1)
+            R_rel = torch.einsum("tjba,tjbc->tjac", R_all_22[:-1], R_all_22[1:])
+            omega = roma.rotmat_to_rotvec(R_rel)
+            alpha = omega[1:] - omega[:-1]
+            j_rot_lam = torch.ones((1, 22), device=device, dtype=dtype)
+            j_rot_lam[:, [1, 2, 4, 5]] = 1.8
+            j_rot_lam[:, [12, 15]] = 2.6
+            j_rot_lam[:, [18, 19, 20, 21]] = 1.6
+            j_rot_lam[:, [7, 8, 10, 11]] = 1.5
+            loss_rot_pop = (j_rot_lam * charbonnier_norm(alpha, eps=0.015 * s_fps2)).mean()
+            loss_rot_hinge = (F.relu(torch.linalg.norm(omega, dim=-1) - om_thresh_22) ** 2).mean() + (
+                F.relu(torch.linalg.norm(alpha, dim=-1) - al_thresh_22) ** 2
+            ).mean()
+
+            J22_d2 = J55[2:, :22] - 2.0 * J55[1:-1, :22] + J55[:-2, :22]
+            loss_j_pop = charbonnier_norm(J22_d2, eps=0.004 * s_fps2).mean()
+            loss_j_hinge = (F.relu(torch.linalg.norm(J22_d2, dim=-1) - jd2_thresh_22) ** 2).mean()
+
+            if is_primary:
+                cam_d2 = t_cw_cur[2:] - 2.0 * t_cw_cur[1:-1] + t_cw_cur[:-2]
+                loss_cam_tr = (cam_d2_gate * (cam_d2**2)).mean() + 0.12 * (cam_t_delta**2).mean()
+            else:
+                loss_cam_tr = torch.zeros((), device=device, dtype=dtype)
+
+            loss_prior = (prior_w_bp[:, :, None, None] * ((Rb_21 - R_bp_ref) ** 2)).mean() + 0.015 * (
+                (Rg_w - R_go_ref) ** 2
+            ).mean()
+            Rb_trace = Rb_21[:, :, 0, 0] + Rb_21[:, :, 1, 1] + Rb_21[:, :, 2, 2]
+            loss_ang_limit = (F.relu(-0.55 - 0.5 * (Rb_trace - 1.0)) ** 2).mean()
+            Rb_k = Rb_21[:, [3, 4]]
+            loss_knee_anat = (F.relu(-0.04 - Rb_k[:, :, 2, 1]) ** 2).mean() + (F.relu(0.94 - Rb_k[:, :, 0, 0]) ** 2).mean()
+            loss_neck_anat = cervical_anatomy_barrier_loss(Rb_21[:, 11], Rb_21[:, 14])
+
+            sh_mid_s2 = (0.5 * (J55[:, 16] + J55[:, 17])).detach()
+            head_up_s2 = ((J55[:, 15] - sh_mid_s2) * t_up_d).sum(dim=-1)
+            head_ant_s2 = ((J55[:, 15] - sh_mid_s2) * t_ant_d).sum(dim=-1)
+            head_up_n2 = ((J55[:, 15] - J55[:, 12].detach()) * t_up_d).sum(dim=-1)
+            head_ant_n2 = ((J55[:, 15] - J55[:, 12].detach()) * t_ant_d).sum(dim=-1)
+            loss_chin_clear = (
+                (F.relu(0.155 - head_up_s2) ** 2).mean()
+                + (F.relu(head_ant_s2 - 0.055) ** 2).mean()
+                + (F.relu(0.145 - head_up_n2) ** 2).mean()
+                + (F.relu(head_ant_n2 - 0.060) ** 2).mean()
+            )
+            eye_nh = torch.eye(3, device=device, dtype=dtype).view(1, 3, 3)
+            loss_neck_neutral = ((Rb_21[:, 11] - eye_nh) ** 2).mean() + ((Rb_21[:, 14] - eye_nh) ** 2).mean()
+
+            loss = (
+                12.0 * loss_2d_body
+                + 2.5 * loss_2d_face_abs
+                + 14.0 * loss_2d_face_rel
+                + 8.0 * loss_2d_foot
+                + 10.0 * loss_2d_hand
+                + 400.0 * loss_pen
+                + 120.0 * loss_contact
+                + 160.0 * loss_stance
+                + 150.0 * loss_skate
+                + 90.0 * loss_touch
+                + 6.0 * loss_palm
+                + 420.0 * loss_sdf
+                + 0.18 * loss_rot_pop
+                + 12.0 * loss_rot_hinge
+                + 12.0 * loss_j_pop
+                + 900.0 * loss_j_hinge
+                + 25.0 * loss_cam_tr
+                + 1.0 * loss_prior
+                + 0.018 * loss_hand_pca
+                + 0.06 * loss_hand_pca_sm
+                + 2.0 * loss_ang_limit
+                + 35.0 * loss_knee_anat
+                + 65.0 * loss_neck_anat
+                + 180.0 * loss_chin_clear
+                + 0.05 * loss_neck_neutral
+            )
+            loss.backward()
+            optimizer.step()
+            scheduler.step()
+
+            if step % 140 == 0 or step == N_STEPS_S2 - 1:
+                with torch.no_grad():
+                    min_z_cm = float(sole_z.min(dim=1).values.min().item() * 100.0)
+                    float3 = int((sole_z.min(dim=1).values > 0.03).sum().item())
+                print(
+                    f"[S2][a{ai} step {step:3d}] loss={loss.item():.4f} | sole_min={min_z_cm:+.2f}cm float>3cm={float3}",
+                    flush=True,
+                )
+
+        if is_primary:
+            t_cw_shared_opt_t = (t_cw_base_t + cam_t_delta).detach()
+
+        # Stage 3: 65/35 Forearm Swing-Twist + World LBS for actor ai
+        with torch.no_grad():
+            Rg_opt = roma.special_gramschmidt(go_w_6d.reshape(T, 3, 2))
+            Rb_opt = roma.special_gramschmidt(bp_6d.reshape(T, 21, 3, 2))
+            tr_w_opt = tr_w_var.detach()
+            _, _, _, _, R_hl_opt, R_hr_opt = fk_a(Rg_opt, Rb_opt, z_L_var.detach(), z_R_var.detach(), tr_w_opt)
+
+            u_L_np = (J_rest_a[20] - J_rest_a[18]).cpu().numpy()
+            u_R_np = (J_rest_a[21] - J_rest_a[19]).cpu().numpy()
+            Rb_opt_np = Rb_opt.cpu().numpy()
+            Rb_split_np = Rb_opt_np.copy()
+            Rb_split_np[:, 17], Rb_split_np[:, 19] = decompose_forearm_swing_twist_np(
+                Rb_opt_np[:, 17], Rb_opt_np[:, 19], u_L_np, alpha=0.65
+            )
+            Rb_split_np[:, 18], Rb_split_np[:, 20] = decompose_forearm_swing_twist_np(
+                Rb_opt_np[:, 18], Rb_opt_np[:, 20], u_R_np, alpha=0.65
+            )
+            Rb_split = torch.from_numpy(Rb_split_np).to(device=device, dtype=dtype)
+            J55_post, _, tips_post, _, _, _ = fk_a(Rg_opt, Rb_split, z_L_var.detach(), z_R_var.detach(), tr_w_opt)
+
+            eye3 = torch.eye(3, device=device, dtype=dtype)
+            eye_face = eye3.view(1, 1, 3, 3).expand(T, 3, 3, 3)
+            R_all_55 = torch.cat([Rg_opt[:, None], Rb_split, eye_face, R_hl_opt, R_hr_opt], dim=1)
+            pose_feat = (R_all_55[:, 1:] - eye3[None, None]).reshape(T, 486)
+            V_s = v_template.shape[0]
+            v_posed = v_shaped_a[None] + (pose_feat @ posedirs.T).reshape(T, V_s, 3)
+            G_rot = [None] * 55
+            G_pos = [None] * 55
+            G_rot[0] = R_all_55[:, 0]
+            G_pos[0] = J_rest_a[0][None].expand(T, 3)
+            for j in range(1, 55):
+                p = int(parents[j])
+                G_rot[j] = G_rot[p] @ R_all_55[:, j]
+                G_pos[j] = G_pos[p] + (G_rot[p] @ dJ_a[j]).squeeze(-1)
+            G_rot_stack = torch.stack(G_rot, dim=1)
+            G_pos_stack = torch.stack(G_pos, dim=1)
+            G_rel_pos = G_pos_stack - torch.einsum("tjab,jb->tja", G_rot_stack, J_rest_a)
+            T_rot = torch.einsum("vj,tjab->tvab", weights_s, G_rot_stack)
+            T_pos = torch.einsum("vj,tja->tva", weights_s, G_rel_pos)
+            verts_w_a = (torch.einsum("tvab,tvb->tva", T_rot, v_posed) + T_pos + tr_w_opt[:, None, :]).cpu().numpy().astype(np.float32)
+            joints_w_a = (G_pos_stack[:, :24] + tr_w_opt[:, None, :]).cpu().numpy().astype(np.float32)
+            s3_results[ai] = {
+                "verts_w": verts_w_a,
+                "joints_w": joints_w_a,
+                "J55_w": J55_post.cpu().numpy().astype(np.float32),
+                "tips_w": tips_post.cpu().numpy().astype(np.float32),
+                "Rg_opt": Rg_opt.cpu().numpy().astype(np.float32),
+                "c_tk_t": c_tk_t,
+                "c_pair_t": c_pair_t,
+                "stance_w_t": stance_w_t,
+                "g_inter_np": g_inter_np,
+            }
+
+    t_cw_opt_np = t_cw_shared_opt_t.cpu().numpy().astype(np.float32)
+    print(f"[S2-S3 Multi] Finished {n_actors} actors in {time.time() - t_opt:.2f}s", flush=True)
+
+    # Multi-actor diagnostic overlay
+    if args.output_overlay:
+        bones_22 = [
+            (0, 1), (1, 4), (4, 7), (7, 10),
+            (0, 2), (2, 5), (5, 8), (8, 11),
+            (0, 3), (3, 6), (6, 9), (9, 12), (12, 15),
+            (9, 13), (13, 16), (16, 18), (18, 20),
+            (9, 14), (14, 17), (17, 19), (19, 21),
+        ]
+        actor_bgr = [(255, 130, 40), (40, 60, 255), (60, 210, 90), (30, 190, 240)]
+        diag_frames = [int(x) for x in np.linspace(0, T - 1, 12)]
+        tiles = []
+        for fi in diag_frames:
+            img = frames_bgr[min(fi, T - 1)].copy()
+            for ai in range(n_actors):
+                col = actor_bgr[ai % len(actor_bgr)]
+                j_cam = (s3_results[ai]["J55_w"][fi, :22] @ R_cw_sm_np[fi].T) + t_cw_opt_np[fi][None, :]
+                uv = j_cam @ K_np[fi].T
+                uv = uv[:, :2] / np.maximum(uv[:, 2:3], 1e-4)
+                for a_i, b_i in bones_22:
+                    pa_pt = (int(round(uv[a_i, 0])), int(round(uv[a_i, 1])))
+                    pb_pt = (int(round(uv[b_i, 0])), int(round(uv[b_i, 1])))
+                    cv2.line(img, pa_pt, pb_pt, col, 3, cv2.LINE_AA)
+            cv2.putText(img, f"f={fi:03d} N={n_actors}", (14, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.95, (0, 255, 255), 2, cv2.LINE_AA)
+            tiles.append(cv2.resize(img, (320, int(320 * H_vid / W_vid))))
+        os.makedirs(os.path.dirname(os.path.abspath(args.output_overlay)), exist_ok=True)
+        cv2.imwrite(args.output_overlay, np.vstack([np.hstack(tiles[:6]), np.hstack(tiles[6:12])]))
+
+    # -----------------------------------------------------------------------
+    # Stage 4 (Multi-Person): NAVER ANNY (Apache-2.0) per actor with ONE shared s_h & floor
+    # -----------------------------------------------------------------------
+    print("\n================ [STAGE 4/5] Multi-Person NAVER ANNY (Apache-2.0) Shared-Scale Export =================", flush=True)
+    t_anny = time.time()
+    anny_smplx = anny.Anny(
+        rig="anny", topology="smplx", local_changes="default", facial_actions="none", pose_parameterization="local-bone"
+    ).to(device=device, dtype=dtype)
+    fitter = anny.AnnyInverter(anny_smplx, verbose=False, max_n_iters=4)
+    with torch.no_grad():
+        rest_v = anny_smplx()["vertices"][0].cpu().numpy()
+        rest_span = rest_v.max(axis=0) - rest_v.min(axis=0)
+        anny_is_z_up = bool(rest_span[2] > rest_span[1])
+
+    def w_to_anny_np(arr: np.ndarray) -> np.ndarray:
+        return arr.copy() if anny_is_z_up else np.stack([arr[..., 0], arr[..., 2], -arr[..., 1]], axis=-1).astype(np.float32)
+
+    def anny_to_w_np(arr: np.ndarray) -> np.ndarray:
+        return arr.copy() if anny_is_z_up else np.stack([arr[..., 0], -arr[..., 2], arr[..., 1]], axis=-1).astype(np.float32)
+
+    def anny_to_w_t(arr: torch.Tensor) -> torch.Tensor:
+        return arr if anny_is_z_up else torch.stack([arr[..., 0], -arr[..., 2], arr[..., 1]], dim=-1)
+
+    init_pheno = dict(PRESETS["fitted"])
+    if args.preset in ("idol_slim", "athletic_female"):
+        init_pheno["gender"] = 0.95
+    elif args.preset == "athletic_male":
+        init_pheno["gender"] = 0.05
+
+    chunk = 60
+    overrides = {k: getattr(args, k) for k in PHENOTYPE_KEYS}
+    per_actor_poses_init = []
+    per_actor_render_pheno = []
+    per_actor_s_h = []
+    for ai in range(n_actors):
+        verts_anny_init = w_to_anny_np(s3_results[ai]["verts_w"])
+        init_poses_list = []
+        locked_pheno: Optional[Dict[str, float]] = None
+        for start in range(0, T, chunk):
+            end = min(start + chunk, T)
+            vt = torch.from_numpy(verts_anny_init[start:end]).to(device=device, dtype=dtype)
+            pose_c, shape_c, _ = fitter(
+                vertices_target=vt,
+                initial_phenotype_kwargs=init_pheno if locked_pheno is None else locked_pheno,
+                shared_phenotypes=True,
+                optimize_phenotypes=(locked_pheno is None),
+                excluded_phenotypes=["age"],
+                post_gd=False,
+            )
+            init_poses_list.append(pose_c.detach().cpu())
+            if locked_pheno is None:
+                pheno_dict = shape_c[0] if isinstance(shape_c, tuple) else shape_c
+                locked_pheno = {k: float(v[0].detach().cpu().item()) for k, v in pheno_dict.items()}
+        assert locked_pheno is not None
+        r_pheno = resolve_phenotypes(args.preset, fitted_pheno=locked_pheno, overrides=overrides)
+        with torch.no_grad():
+            p_lock_1 = {k: torch.tensor([v], device=device, dtype=dtype) for k, v in locked_pheno.items()}
+            p_rend_1 = {k: torch.tensor([v], device=device, dtype=dtype) for k, v in r_pheno.items()}
+            v_lr = anny_to_w_t(anny_smplx(phenotype_kwargs=p_lock_1)["vertices"][0])
+            v_rr = anny_to_w_t(anny_smplx(phenotype_kwargs=p_rend_1)["vertices"][0])
+            s_h_a = float((v_rr[:, 2].max() - v_rr[:, 2].min()).item()) / max(1e-4, float((v_lr[:, 2].max() - v_lr[:, 2].min()).item()))
+        per_actor_poses_init.append(torch.cat(init_poses_list, dim=0).to(device=device, dtype=dtype))
+        per_actor_render_pheno.append(r_pheno)
+        per_actor_s_h.append(s_h_a)
+
+    # Use ONE shared projective scale s_h (primary actor) so all actors stay in exact 3D relative alignment
+    s_h_shared = float(per_actor_s_h[primary_idx])
+    print(f"[ANNY-MultiScale] shared s_h={s_h_shared:.4f} (per-actor raw={[round(x, 3) for x in per_actor_s_h]})", flush=True)
+    _, t_cw_scaled_np = apply_projective_height_scale(s3_results[primary_idx]["verts_w"], t_cw_opt_np, s_h_shared)
+
+    estimated_joint_ids = [
+        jid for jid, jverts in enumerate(fitter.partitioning["joint_vertex_sets"]) if len(jverts) > 0 and jid not in fitter.indices_identity
+    ]
+    if 0 not in estimated_joint_ids:
+        estimated_joint_ids.insert(0, 0)
+    est_ids_t = torch.tensor(estimated_joint_ids, dtype=torch.long, device=device)
+    bone_labels = list(anny_smplx.bone_labels)
+    aux_mask_t = torch.tensor(
+        [
+            1.0
+            if (
+                any(tok in bone_labels[jid].lower() for tok in ("spine", "clavicle", "twist", "breast", "rib", "pelvis_aux"))
+                and not any(tok in bone_labels[jid].lower() for tok in ("upperarm", "lowerarm", "hand", "thigh", "calf", "foot", "shoulder"))
+            )
+            else 0.0
+            for jid in estimated_joint_ids
+        ],
+        device=device,
+        dtype=dtype,
+    )
+    unique_ids = fitter.unique_ids
+    eye_est = torch.eye(3, device=device, dtype=dtype).view(1, 1, 3, 3)
+    sole_idx_t = torch.tensor(SOLE_VERTS, dtype=torch.long, device=device)
+
+    def charb_t(x: torch.Tensor, eps: float) -> torch.Tensor:
+        return torch.sqrt((x**2).sum(dim=-1) + eps * eps) - eps
+
+    def softmin_t(z: torch.Tensor, tau: float = 0.005) -> torch.Tensor:
+        return -tau * torch.logsumexp(-z / tau, dim=-1)
+
+    anny_native = anny.Anny(
+        rig="anny", topology="anny", local_changes="default", facial_actions="none", pose_parameterization="local-bone"
+    ).to(device=device, dtype=dtype)
+    native_bone_map = {lbl: idx for idx, lbl in enumerate(anny_native.bone_labels)}
+    BODYKUN_BONE_SPEC = [
+        ("shoulder_L", ("upperarm01.L", "shoulder01.L")),
+        ("shoulder_R", ("upperarm01.R", "shoulder01.R")),
+        ("elbow_L", ("lowerarm01.L",)),
+        ("elbow_R", ("lowerarm01.R",)),
+        ("wrist_L", ("wrist.L", "lowerarm02.L")),
+        ("wrist_R", ("wrist.R", "lowerarm02.R")),
+        ("hip_L", ("upperleg01.L", "pelvis.L")),
+        ("hip_R", ("upperleg01.R", "pelvis.R")),
+        ("knee_L", ("lowerleg01.L", "upperleg02.L")),
+        ("knee_R", ("lowerleg01.R", "upperleg02.R")),
+        ("ankle_L", ("foot.L", "lowerleg02.L")),
+        ("ankle_R", ("foot.R", "lowerleg02.R")),
+        ("waist", ("spine03", "spine04")),
+    ]
+    bodykun_bone_ids = [next((native_bone_map[c] for c in cands if c in native_bone_map), -1) for _, cands in BODYKUN_BONE_SPEC]
+    can_export_bodykun = all(bid >= 0 for bid in bodykun_bone_ids)
+
+    actors_anny_verts_list = []
+    actors_joints_scaled_list = []
+    actors_bodykun_list = []
+
+    for ai in range(n_actors):
+        verts_w_sc = (s3_results[ai]["verts_w"] * s_h_shared).astype(np.float32)
+        joints_w_sc = (s3_results[ai]["joints_w"] * s_h_shared).astype(np.float32)
+        poses_init_a = per_actor_poses_init[ai].clone()
+        poses_init_a[:, 0, :3, 3] = poses_init_a[:, 0, :3, 3] * s_h_shared
+        r_pheno = per_actor_render_pheno[ai]
+
+        R0_est = poses_init_a[:, est_ids_t, :3, :3].detach()
+        rot6d_var = R0_est[:, :, :, :2].reshape(T, len(estimated_joint_ids), 6).clone().requires_grad_(True)
+        root_t_var = poses_init_a[:, 0, :3, 3].detach().clone().requires_grad_(True)
+        vt_unique = torch.from_numpy(w_to_anny_np(verts_w_sc)).to(device=device, dtype=dtype)[:, unique_ids, :]
+        pheno_batch = {k: torch.full((T,), v, device=device, dtype=dtype) for k, v in r_pheno.items()}
+        pose_base = torch.eye(4, device=device, dtype=dtype).view(1, 1, 4, 4).expand(T, poses_init_a.shape[1], 4, 4).clone()
+
+        anny_opt = torch.optim.Adam([{"params": [rot6d_var], "lr": 0.022}, {"params": [root_t_var], "lr": 0.008}])
+        N_STEPS_S4 = 160
+        anny_sched = torch.optim.lr_scheduler.CosineAnnealingLR(anny_opt, T_max=N_STEPS_S4, eta_min=0.0015)
+        c_tk_t = s3_results[ai]["c_tk_t"]
+        c_pair_t = s3_results[ai]["c_pair_t"]
+        stance_w_t = s3_results[ai]["stance_w_t"]
+
+        for step in range(N_STEPS_S4):
+            anny_opt.zero_grad(set_to_none=True)
+            R_est = roma.special_gramschmidt(rot6d_var.reshape(T, len(estimated_joint_ids), 3, 2))
+            pose_cur = pose_base.clone()
+            pose_cur[:, est_ids_t, :3, :3] = R_est
+            pose_cur[:, 0, :3, 3] = root_t_var
+            out = anny_smplx(pose_parameters=pose_cur, phenotype_kwargs=pheno_batch, pose_parameterization="local-bone")
+            v_full_anny = out["vertices"]
+            v_hat_u = v_full_anny[:, unique_ids, :]
+            v_full_w = anny_to_w_t(v_full_anny)
+            sole_anny_w = v_full_w[:, sole_idx_t, :]
+            sole_anny_z = sole_anny_w[:, :, 2]
+
+            loss_v = ((v_hat_u - vt_unique) ** 2).mean()
+            loss_a_pen = (F.relu(-sole_anny_z) ** 2).mean()
+            loss_a_contact = (c_tk_t * (sole_anny_z**2)).mean()
+            loss_a_stance = (stance_w_t * (softmin_t(sole_anny_z, tau=0.005) ** 2)).mean()
+            loss_a_skate = (c_pair_t * ((sole_anny_w[1:] - sole_anny_w[:-1]) ** 2).sum(dim=-1)).mean()
+            R_rel_a = torch.einsum("tjba,tjbc->tjac", R_est[:-1], R_est[1:])
+            om_a = roma.rotmat_to_rotvec(R_rel_a)
+            al_a = om_a[1:] - om_a[:-1]
+            loss_a_rot = charb_t(al_a, eps=0.015 * s_fps2).mean()
+            loss_a_rot_hinge = (F.relu(torch.linalg.norm(om_a, dim=-1) - 0.50 * s_fps) ** 2).mean() + (
+                F.relu(torch.linalg.norm(al_a, dim=-1) - 0.42 * s_fps2) ** 2
+            ).mean()
+            v_d2 = v_hat_u[2:] - 2.0 * v_hat_u[1:-1] + v_hat_u[:-2]
+            loss_a_surf = charb_t(v_d2, eps=0.004 * s_fps2).mean()
+            loss_a_surf_hinge = (F.relu(torch.linalg.norm(v_d2, dim=-1) - 0.075 * s_fps2) ** 2).mean()
+            rt_d2 = root_t_var[2:] - 2.0 * root_t_var[1:-1] + root_t_var[:-2]
+            loss_a_rt = charb_t(rt_d2, eps=0.003 * s_fps2).mean()
+            loss_null_reg = (aux_mask_t[None, :, None, None] * ((R_est - eye_est) ** 2)).mean()
+
+            loss = (
+                1.0 * loss_v
+                + 250.0 * loss_a_pen
+                + 80.0 * loss_a_contact
+                + 100.0 * loss_a_stance
+                + 90.0 * loss_a_skate
+                + 0.012 * loss_a_rot
+                + 0.8 * loss_a_rot_hinge
+                + 0.30 * loss_a_surf
+                + 30.0 * loss_a_surf_hinge
+                + 0.25 * loss_a_rt
+                + 1e-5 * loss_null_reg
+            )
+            loss.backward()
+            anny_opt.step()
+            anny_sched.step()
+            if step % 80 == 0 or step == N_STEPS_S4 - 1:
+                with torch.no_grad():
+                    pve_mm = float(1000.0 * torch.norm(v_hat_u - vt_unique, dim=-1).mean().item())
+                print(f"[ANNY-S4][a{ai} step {step:3d}] PVE={pve_mm:.2f}mm", flush=True)
+
+        with torch.no_grad():
+            R_est_final = roma.special_gramschmidt(rot6d_var.reshape(T, len(estimated_joint_ids), 3, 2))
+            poses_final = pose_base.clone()
+            poses_final[:, est_ids_t, :3, :3] = R_est_final
+            poses_final[:, 0, :3, 3] = root_t_var
+
+            out_v = []
+            out_bk = []
+            for start in range(0, T, chunk):
+                end = min(start + chunk, T)
+                b = end - start
+                p_b = poses_final[start:end]
+                ph_b = {k: torch.full((b,), v, device=device, dtype=dtype) for k, v in r_pheno.items()}
+                out_n = anny_native(pose_parameters=p_b, phenotype_kwargs=ph_b, pose_parameterization="local-bone")
+                out_v.append(out_n["vertices"].detach().cpu().numpy())
+                if can_export_bodykun and "bone_poses" in out_n:
+                    out_bk.append(out_n["bone_poses"][:, bodykun_bone_ids, :3, 3].detach().cpu().numpy())
+        actors_anny_verts_list.append(anny_to_w_np(np.concatenate(out_v, axis=0).astype(np.float32)))
+        actors_joints_scaled_list.append(joints_w_sc)
+        if can_export_bodykun and out_bk:
+            actors_bodykun_list.append(anny_to_w_np(np.concatenate(out_bk, axis=0).astype(np.float32)))
+
+    actors_verts = np.stack(actors_anny_verts_list, axis=0).astype(np.float32)  # (N, T, 13718, 3)
+    actors_joints = np.stack(actors_joints_scaled_list, axis=0).astype(np.float32)  # (N, T, 24, 3)
+    actors_bodykun = np.stack(actors_bodykun_list, axis=0).astype(np.float32) if len(actors_bodykun_list) == n_actors else None
+
+    # ONE shared native floor offset across all visible actors so everyone stands on Z=0
+    valid_min_zs = []
+    for ai in range(n_actors):
+        mz = actors_verts[ai, :, :, 2].min(axis=1)
+        valid_min_zs.append(mz[track_valid[ai]] if track_valid[ai].any() else mz)
+    native_floor_off = float(np.percentile(np.concatenate(valid_min_zs, axis=0), 10.0))
+    actors_verts[..., 2] -= native_floor_off
+    actors_joints[..., 2] -= native_floor_off
+    if actors_bodykun is not None:
+        actors_bodykun[..., 2] -= native_floor_off
+
+    # Per-frame shared dip lift across visible actors so nobody clips beneath Z=0
+    lift_applied = compute_shared_floor_dip_lift(actors_verts, track_valid, dip_thresh=-0.002)
+    if lift_applied.size > 0 and float(lift_applied.max()) > 0.0:
+        actors_verts[..., 2] += lift_applied[None, :, None]
+        actors_joints[..., 2] += lift_applied[None, :, None]
+        if actors_bodykun is not None:
+            actors_bodykun[..., 2] += lift_applied[None, :, None]
+
+    # Per-actor ground anchoring when feet are out-of-frame (close-up) or sustained hover occurs
+    kpts_w_arr = np.stack(kpts_w_all, axis=0)  # (N, T, 133)
+    actors_foot_vis = (kpts_w_arr[:, :T, 15:23].max(axis=2) > 0.25) & track_valid
+    anchor_dz = compute_actor_ground_anchor_z(
+        actors_verts,
+        track_valid,
+        foot_vis_mask=actors_foot_vis,
+        allow_airborne=allow_airborne,
+        max_float_m=0.08,
+    )
+    if np.abs(anchor_dz).max() > 1e-4:
+        actors_verts[..., 2] += anchor_dz[:, :, None]
+        actors_joints[..., 2] += anchor_dz[:, :, None]
+        if actors_bodykun is not None:
+            actors_bodykun[..., 2] += anchor_dz[:, :, None]
+        print(
+            f"[FloorAnchor] Applied per-actor Z ground anchor: max_pull={float(-anchor_dz.min())*100:.1f}cm, "
+            f"max_lift={float(anchor_dz.max())*100:.1f}cm",
+            flush=True,
+        )
+
+    total_native_z = (native_floor_off - lift_applied).astype(np.float32)
+    z_vec_native = np.stack([np.zeros(T, dtype=np.float32), np.zeros(T, dtype=np.float32), total_native_z], axis=-1)
+    t_cw_final_np = t_cw_scaled_np + np.einsum("tab,tb->ta", R_cw_sm_np, z_vec_native)
+    C_bl_anim, R_bl_anim = extrinsics_to_blender_camera(R_cw_sm_np, t_cw_final_np)
+
+    raw_faces = (
+        anny_native.faces.detach().cpu().numpy() if hasattr(anny_native.faces, "detach") else np.asarray(anny_native.faces)
+    )
+    tri_faces = triangulate_faces(raw_faces)
+
+    fx_med = float(np.median(K_np[:, 0, 0]))
+    fy_med = float(np.median(K_np[:, 1, 1]))
+    p_verts = actors_verts[primary_idx]
+    min_z_f = p_verts[:, :, 2].min(axis=1)
+    v_d2_anny = np.linalg.norm(np.diff(p_verts, n=2, axis=0), axis=-1) * 1000.0
+    qa_summary = {
+        "n_actors": int(n_actors),
+        "primary_actor_idx": int(primary_idx),
+        "n_frames": int(T),
+        "fps": float(fps),
+        "preset": args.preset,
+        "float_gt_3cm_frames": int((min_z_f > 0.03).sum()),
+        "min_z_max_cm": float(min_z_f.max() * 100.0),
+        "min_z_min_cm": float(min_z_f.min() * 100.0),
+        "pen_lt_m05cm_frames": int((min_z_f < -0.005).sum()),
+        "anny_v_d2_mean_mm": float(v_d2_anny.mean()),
+        "anny_v_d2_max_mm": float(v_d2_anny.max()),
+        "s_h": float(s_h_shared),
+        "actors": [
+            {
+                "actor_idx": ai,
+                "track_id": int(actors_meta[ai]["track_id"]),
+                "valid_frames": int(track_valid[ai].sum()),
+                "min_z_min_cm": float(actors_verts[ai, :, :, 2].min() * 100.0),
+            }
+            for ai in range(n_actors)
+        ],
+    }
+    if args.output_qa:
+        os.makedirs(os.path.dirname(os.path.abspath(args.output_qa)), exist_ok=True)
+        with open(args.output_qa, "w") as jf:
+            json.dump(qa_summary, jf, indent=2)
+
+    meta = {
+        "model": "NAVER ANNY v0.6+ (Apache-2.0, MotionLock v4 Multi-Person Shared-World)",
+        "mesh_license": "Apache-2.0 (NAVER Corp. ANNY)",
+        "code_license": "MIT (blackai-dev/motionlock)",
+        "n_actors": int(n_actors),
+        "primary_actor_idx": int(primary_idx),
+        "preset": args.preset,
+        "phenotype": per_actor_render_pheno[primary_idx],
+        "fps": fps,
+        "fx_px": fx_med,
+        "fy_px": fy_med,
+        "src_w": W_vid,
+        "src_h": H_vid,
+        "qa": qa_summary,
+    }
+    head_vertices_np = None
+    try:
+        from anny.face_segmentation import get_face_segmentation_mask
+
+        _head_labels = [
+            "head", "eye_cavity.R", "eye_cavity.L", "mouth_cavity",
+            "eye_front.L", "eye_back.L", "eye_front.R", "eye_back.R", "tongue",
+        ]
+        _head_fmask = get_face_segmentation_mask(anny_native, _head_labels).cpu().numpy()
+        head_vertices_np = np.unique(tri_faces[_head_fmask]).astype(np.int32)
+    except Exception as _e:
+        print(f"[ANNY] Optional head_vertices segmentation export skipped: {_e}", flush=True)
+
+    export_payload = {
+        "verts": actors_verts[primary_idx],
+        "faces": tri_faces,
+        "root_traj": actors_joints[primary_idx, :, 0, :].astype(np.float32),
+        "n_actors": np.array([n_actors], dtype=np.int32),
+        "actors_verts": actors_verts,
+        "actors_root_traj": actors_joints[:, :, 0, :].astype(np.float32),
+        "actors_valid_mask": track_valid.astype(np.bool_),
+        "actors_track_ids": np.array([int(a["track_id"]) for a in actors_meta], dtype=np.int32),
+        "cam_loc_anim": C_bl_anim,
+        "cam_rot_anim": R_bl_anim,
+        "fps": np.array([fps], dtype=np.float32),
+        "cam_intrinsics": np.array([fx_med, fy_med, W_vid, H_vid], dtype=np.float32),
+        "meta_json": np.array([json.dumps(meta)]),
+    }
+    if head_vertices_np is not None and head_vertices_np.size >= 24:
+        export_payload["head_vertices"] = head_vertices_np
+    if actors_bodykun is not None:
+        export_payload["bodykun_joints"] = actors_bodykun[primary_idx].astype(np.float32)
+        export_payload["actors_bodykun_joints"] = actors_bodykun.astype(np.float32)
+        export_payload["bodykun_joint_names"] = np.array([name for name, _ in BODYKUN_BONE_SPEC])
+
+    validate_apache2_anny_export_payload(export_payload)
+    os.makedirs(os.path.dirname(os.path.abspath(args.output_npz)), exist_ok=True)
+    np.savez_compressed(args.output_npz, **export_payload)
+    print(
+        f"[ANNY-Multi] Saved 100% Apache-2.0 {args.output_npz}: actors_verts={actors_verts.shape}, faces={tri_faces.shape} "
+        f"(elapsed {time.time() - t_anny:.1f}s)",
+        flush=True,
+    )
+
+    del anny_smplx, anny_native, fitter
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    if args.skip_blender:
+        print(f"\n[DONE v4 Multi (--skip-blender)] Elapsed = {time.time() - t0_all:.1f}s -> {args.output_npz}", flush=True)
+        return
+
+    print("\n================ [STAGE 5/5] Blender 4.2 Cycles GPU Multi-Actor Studio Render =================", flush=True)
+    blender_bin = os.environ.get("BLENDER_BIN", "/content/blender-4.2.10-linux-x64/blender")
+    if not os.path.isfile(blender_bin):
+        run_cmd(
+            "curl -fSL --retry 3 https://download.blender.org/release/Blender4.2/blender-4.2.10-linux-x64.tar.xz -o /content/blender.tar.xz "
+            "&& tar -xf /content/blender.tar.xz -C /content && rm -f /content/blender.tar.xz",
+            "install-blender-4.2",
+        )
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    blender_py_candidates = [
+        os.path.join(script_dir, "blender_studio_anny.py"),
+        os.path.join(script_dir, "blender_studio_whitemodel_v4.py"),
+        "/content/blender_studio_anny.py",
+        "/content/blender_studio_whitemodel_v4.py",
+    ]
+    blender_py = next((p for p in blender_py_candidates if os.path.isfile(p)), "")
+    if not blender_py:
+        raise FileNotFoundError("Could not locate blender_studio_anny.py for Stage 5 rendering")
+
+    out_frames = "/content/frames_v4_anny"
+    shutil.rmtree(out_frames, ignore_errors=True)
+    os.makedirs(out_frames, exist_ok=True)
+    b_env = os.environ.copy()
+    b_env.update(
+        {
+            "SMPL_NPZ": args.output_npz,
+            "OUT_DIR": out_frames,
+            "RES_W": str(res_w),
+            "RES_H": str(res_h),
+            "FPS": str(int(round(fps))),
+            "RENDER_SAMPLES": str(args.render_samples),
+            "SUBSURF_LEVELS": str(args.subsurf_levels),
+            "CAM_MODE": args.cam_mode,
+            "USE_MOTION_BLUR": "0",
+            "CYCLES_BACKEND": "CUDA",
+        }
+    )
+    run_cmd(f"{blender_bin} --background --python-exit-code 1 --python {blender_py}", "blender-cycles-render-v4-multi", env=b_env)
+    os.makedirs(os.path.dirname(os.path.abspath(args.output_mp4)), exist_ok=True)
+    run_cmd(
+        f"ffmpeg -y -v error -framerate {int(round(fps))} -i {out_frames}/frame_%04d.png "
+        f"-c:v libx264 -pix_fmt yuv420p -crf 17 -preset medium -movflags +faststart {args.output_mp4}",
+        "encode-v4-mp4",
+    )
+    print(f"\n[ALL DONE v4 Multi ({n_actors} actors)] Total elapsed = {time.time() - t0_all:.1f}s -> {args.output_mp4}", flush=True)
 
 
 def main() -> None:
@@ -729,6 +2318,8 @@ def main() -> None:
         g_env["SMPLX_NEUTRAL"] = smplx_path
         g_env["OUT_NPZ"] = "/content/v4_gvhmr_raw_bridge.npz"
         g_env["STATIC_CAM"] = str(args.static_cam)
+        g_env["MAX_PERSONS"] = str(max(1, int(args.max_persons)))
+        g_env["MIN_TRACK_RATIO"] = str(float(args.min_track_ratio))
         g_env["FPS"] = str(int(round(fps)))
         rc_g = run_cmd(f"{sys.executable} {gvhmr_script}", "gvhmr-auto-extract", env=g_env, check=False)
         if os.path.isfile("/content/hmr4d_results.pt"):
@@ -768,6 +2359,31 @@ def main() -> None:
     H_vid, W_vid = frames_bgr[0].shape[:2]
     res_w, res_h = resolve_render_resolution(str(args.res_w), str(args.res_h), W_vid, H_vid)
     print(f"[Video] Loaded {T_vid} frames @ {W_vid}x{H_vid} (render target={res_w}x{res_h}@{fps:g}fps)", flush=True)
+
+    # Dispatch to multi-person shared-world pipeline when GVHMR produced >= 2 actors
+    raw_pt_peek = torch.load(gvhmr_pt, map_location="cpu", weights_only=False)
+    actors_meta, primary_idx, K_np_peek, T_peek = _parse_gvhmr_actors(raw_pt_peek, T_vid)
+    if len(actors_meta) > 1:
+        _run_multi_person_pipeline(
+            args=args,
+            raw_pt=raw_pt_peek,
+            actors_meta=actors_meta,
+            primary_idx=primary_idx,
+            K_np=K_np_peek,
+            T=T_peek,
+            frames_bgr=frames_bgr,
+            W_vid=W_vid,
+            H_vid=H_vid,
+            res_w=res_w,
+            res_h=res_h,
+            fps=fps,
+            allow_airborne=allow_airborne,
+            smplx_path=smplx_path,
+            device=device,
+            dtype=dtype,
+            t0_all=t0_all,
+        )
+        return
 
     # -----------------------------------------------------------------------
     # Stage 1: RTMPose-WholeBody 133-kpt + SimCC Calibration + Hampel + 1-Euro
@@ -846,7 +2462,7 @@ def main() -> None:
     print("\n================ [STAGE 2/5] Gravity-Aligned World-Space Joint Optimization (Body+Feet+42-kpt Hands) =================", flush=True)
     t_opt = time.time()
 
-    raw_pt = torch.load(gvhmr_pt, map_location="cpu", weights_only=False)
+    raw_pt = raw_pt_peek
     incam = raw_pt["smpl_params_incam"]
     globp = raw_pt["smpl_params_global"]
     K_full = raw_pt["K_fullimg"].float()

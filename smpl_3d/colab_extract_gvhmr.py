@@ -17,6 +17,8 @@ Optional env vars:
   STATIC_CAM          : "1" for fixed tripod camera (default "1"); "0" enables moving camera via SimpleVO
   FALLBACK_STATIC_CAM : "1" (default) to automatically fall back to STATIC_CAM=1 if pycolmap/SimpleVO fails;
                         set "0" to fail hard when STATIC_CAM=0 cannot run SimpleVO
+  MAX_PERSONS         : max tracked actors to extract (default "1"; set "2".."4" for multi-person whitebox)
+  MIN_TRACK_RATIO     : minimum visible frame ratio [0..1] for secondary tracks (default "0.25")
   FPS                 : output frame rate metadata for foot-contact lock (default "24")
 """
 
@@ -115,6 +117,162 @@ def resolve_camera_rotations(
         raise RuntimeError(guidance) from exc
 
 
+def _bbox_iou_xyxy(a, b) -> float:
+    x1 = max(float(a[0]), float(b[0]))
+    y1 = max(float(a[1]), float(b[1]))
+    x2 = min(float(a[2]), float(b[2]))
+    y2 = min(float(a[3]), float(b[3]))
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, float(a[2]) - float(a[0])) * max(0.0, float(a[3]) - float(a[1]))
+    area_b = max(0.0, float(b[2]) - float(b[0])) * max(0.0, float(b[3]) - float(b[1]))
+    denom = area_a + area_b - inter
+    return inter / denom if denom > 1e-6 else 0.0
+
+
+def _moving_average_1d_edge(arr, window: int = 5):
+    import numpy as np
+
+    out = np.asarray(arr, dtype=np.float32)
+    T = out.shape[0]
+    if T <= 1 or window <= 1:
+        return out.copy()
+    w = min(int(window), T)
+    if w % 2 == 0:
+        w = max(1, w - 1)
+    pad = w // 2
+    padded = np.pad(out, ((pad, pad), (0, 0)), mode="edge")
+    kernel = np.ones((w,), dtype=np.float32) / float(w)
+    res = np.empty_like(out)
+    for c in range(out.shape[1]):
+        res[:, c] = np.convolve(padded[:, c], kernel, mode="valid")
+    return res
+
+
+def select_multi_person_tracks(
+    track_history,
+    length: int,
+    width: int,
+    height: int,
+    *,
+    max_persons: int = 1,
+    min_track_ratio: float = 0.25,
+    min_area_ratio: float = 0.08,
+    max_dup_iou: float = 0.70,
+    smooth_window: int = 5,
+) -> list[dict]:
+    """Select up to *max_persons* stable actor tracks from YOLO/ByteTrack history.
+
+    - Ranks tracks by normalized bbox area sum (matching GVHMR Tracker.sort_track_length).
+    - Always keeps the top-1 track if any detection exists.
+    - Filters secondary tracks by visibility ratio, relative bbox area, and duplicate IoU.
+    - Linearly interpolates missing/occluded frames (clamping edges) and applies 2-pass
+      moving-average smoothing so GVHMR receives continuous ``bbx_xyxy (T, 4)``, while
+      preserving exact ``valid_mask (T,)`` for downstream occlusion-aware optimization/render.
+    - Orders selected tracks deterministically left-to-right by median bbox center X so
+      color assignment (e.g. Actor 0 = cobalt blue, Actor 1 = crimson red) is stable.
+    """
+    from collections import defaultdict
+    import numpy as np
+
+    T = max(1, int(length))
+    max_p = max(1, int(max_persons))
+    denom_wh = max(1.0, float(width) * float(height))
+
+    id_to_frames = defaultdict(list)
+    id_to_boxes = defaultdict(list)
+    for fi, frame_dets in enumerate(track_history):
+        if fi >= T:
+            break
+        seen_in_frame = set()
+        for det in frame_dets:
+            tid = int(det["id"])
+            if tid in seen_in_frame:
+                continue
+            seen_in_frame.add(tid)
+            id_to_frames[tid].append(fi)
+            id_to_boxes[tid].append(np.asarray(det["bbx_xyxy"], dtype=np.float32)[:4])
+
+    if not id_to_frames:
+        return []
+
+    candidates = []
+    for tid, fids in id_to_frames.items():
+        fids_arr = np.asarray(fids, dtype=np.int64)
+        boxes_arr = np.stack(id_to_boxes[tid], axis=0).astype(np.float32)
+        wh = np.maximum(0.0, boxes_arr[:, 2:4] - boxes_arr[:, 0:2])
+        area_sum = float((wh[:, 0] * wh[:, 1] / denom_wh).sum())
+        coverage = float(len(fids_arr)) / float(T)
+        median_cx = float(np.median(0.5 * (boxes_arr[:, 0] + boxes_arr[:, 2])))
+        candidates.append(
+            {
+                "track_id": tid,
+                "frame_ids": fids_arr,
+                "boxes_raw": boxes_arr,
+                "frame_map": {int(f): boxes_arr[i] for i, f in enumerate(fids_arr)},
+                "area_sum": area_sum,
+                "coverage": coverage,
+                "median_cx": median_cx,
+            }
+        )
+
+    candidates.sort(key=lambda c: (c["area_sum"], c["coverage"]), reverse=True)
+    top_area = max(candidates[0]["area_sum"], 1e-8)
+
+    selected = []
+    for cand in candidates:
+        if len(selected) >= max_p:
+            break
+        if len(selected) > 0:
+            if cand["coverage"] < float(min_track_ratio):
+                continue
+            if cand["area_sum"] < top_area * float(min_area_ratio):
+                continue
+            is_dup = False
+            for prev in selected:
+                shared = set(cand["frame_map"].keys()) & set(prev["frame_map"].keys())
+                if shared:
+                    ious = [_bbox_iou_xyxy(cand["frame_map"][f], prev["frame_map"][f]) for f in shared]
+                    if float(np.median(ious)) >= float(max_dup_iou):
+                        is_dup = True
+                        break
+            if is_dup:
+                continue
+        selected.append(cand)
+
+    # Deterministic left-to-right ordering for multi-actor color stability
+    if len(selected) > 1:
+        selected.sort(key=lambda c: c["median_cx"])
+
+    all_t = np.arange(T, dtype=np.float64)
+    out_tracks = []
+    for c in selected:
+        fids_arr = c["frame_ids"]
+        boxes_arr = c["boxes_raw"]
+        valid_mask = np.zeros((T,), dtype=bool)
+        valid_mask[fids_arr] = True
+
+        bbx_interp = np.empty((T, 4), dtype=np.float32)
+        fids_f = fids_arr.astype(np.float64)
+        for col in range(4):
+            bbx_interp[:, col] = np.interp(all_t, fids_f, boxes_arr[:, col].astype(np.float64)).astype(np.float32)
+        bbx_smooth = _moving_average_1d_edge(bbx_interp, window=smooth_window)
+        bbx_smooth = _moving_average_1d_edge(bbx_smooth, window=smooth_window)
+
+        out_tracks.append(
+            {
+                "track_id": int(c["track_id"]),
+                "bbx_xyxy": bbx_smooth,
+                "valid_mask": valid_mask,
+                "coverage": float(c["coverage"]),
+                "area_sum": float(c["area_sum"]),
+                "median_cx": float(c["median_cx"]),
+            }
+        )
+    return out_tracks
+
+
 def run(cmd: str, tag: str):
     print(f"\n>>> [{tag}] {cmd}", flush=True)
     ts = time.time()
@@ -135,6 +293,8 @@ def main():
     OUT_NPZ = os.environ.get("OUT_NPZ", "/content/smpl_motion_gvhmr.npz")
     STATIC_CAM = os.environ.get("STATIC_CAM", "1") == "1"
     FALLBACK_STATIC_CAM = os.environ.get("FALLBACK_STATIC_CAM", "1") == "1"
+    MAX_PERSONS = max(1, int(os.environ.get("MAX_PERSONS", "1")))
+    MIN_TRACK_RATIO = float(os.environ.get("MIN_TRACK_RATIO", "0.25"))
     FPS = float(os.environ.get("FPS", "24"))
     SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -345,16 +505,19 @@ print("[Shim] Installed pure-PyTorch pytorch3d.transforms + ops.knn shim at", pk
 import os, shutil, sys, types
 os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"
 from pathlib import Path
+import numpy as np
 import torch
 from hydra import initialize_config_module, compose
 from hydra.utils import instantiate
 
 sys.path.insert(0, {SCRIPT_DIR!r})
-from colab_extract_gvhmr import resolve_camera_rotations
+from colab_extract_gvhmr import resolve_camera_rotations, select_multi_person_tracks
 
 video_path = Path({INPUT_VIDEO!r})
 static_cam = {STATIC_CAM!r}
 fallback_static_cam = {FALLBACK_STATIC_CAM!r}
+max_persons = {MAX_PERSONS!r}
+min_track_ratio = {MIN_TRACK_RATIO!r}
 
 # Stub unused viz/training-only imports eagerly pulled by register_store_gvhmr()
 class _StubMod(types.ModuleType):
@@ -416,21 +579,45 @@ if dst_vid.resolve() != video_path.resolve():
 length, width, height = get_video_lwh(dst_vid)
 print(
     f"[GVHMR] Video={{dst_vid}} L={{length}} W={{width}} H={{height}} "
-    f"static_cam={{static_cam}} fallback_static_cam={{fallback_static_cam}}",
+    f"static_cam={{static_cam}} fallback_static_cam={{fallback_static_cam}} max_persons={{max_persons}}",
     flush=True,
 )
 
-# Preprocess: YOLO Tracker -> ViTPose -> HMR2 ViT Features -> guarded SimpleVO
+# Preprocess: YOLO Tracker -> (Single or Multi-Person Tracks) -> ViTPose -> HMR2 ViT Features -> shared SimpleVO
 tracker = Tracker()
-bbx_xyxy = tracker.get_one_track(str(dst_vid)).float()
-bbx_xys = get_bbx_xys_from_xyxy(bbx_xyxy, base_enlarge=1.2).float()
+if max_persons <= 1:
+    bbx_xyxy = tracker.get_one_track(str(dst_vid)).float()
+    selected_tracks = [
+        {{
+            "track_id": 0,
+            "bbx_xyxy": bbx_xyxy.cpu().numpy(),
+            "valid_mask": np.ones((length,), dtype=bool),
+            "coverage": 1.0,
+            "area_sum": 1.0,
+            "median_cx": float(np.median(0.5 * (bbx_xyxy[:, 0].cpu().numpy() + bbx_xyxy[:, 2].cpu().numpy()))),
+        }}
+    ]
+else:
+    track_history = tracker.track(str(dst_vid))
+    selected_tracks = select_multi_person_tracks(
+        track_history,
+        length,
+        width,
+        height,
+        max_persons=max_persons,
+        min_track_ratio=min_track_ratio,
+    )
+    if not selected_tracks:
+        raise RuntimeError("[GVHMR] No human tracks detected in video.")
+    print(
+        f"[GVHMR] Selected {{len(selected_tracks)}}/{{max_persons}} tracks (left->right): "
+        + ", ".join(
+            f"a{{i}}(id={{tr['track_id']}}, cov={{tr['coverage']*100:.0f}}%, cx={{tr['median_cx']:.0f}}px)"
+            for i, tr in enumerate(selected_tracks)
+        ),
+        flush=True,
+    )
 del tracker
-torch.cuda.empty_cache()
-
-vitpose = VitPoseExtractor().extract(str(dst_vid), bbx_xys)
-torch.cuda.empty_cache()
-
-vit_features = Extractor().extract_video_features(str(dst_vid), bbx_xys)
 torch.cuda.empty_cache()
 
 R_w2c_np, effective_static_cam, cam_note = resolve_camera_rotations(
@@ -443,25 +630,96 @@ R_w2c_np, effective_static_cam, cam_note = resolve_camera_rotations(
 )
 print(f"[GVHMR] Camera mode={{cam_note}} effective_static_cam={{effective_static_cam}}", flush=True)
 R_w2c = torch.from_numpy(R_w2c_np)
-
+cam_angvel = compute_cam_angvel(R_w2c)
 K_fullimg = estimate_K(width, height).repeat(length, 1, 1)
-data = {{
-    "length": torch.tensor(length),
-    "bbx_xys": bbx_xys,
-    "kp2d": vitpose,
-    "K_fullimg": K_fullimg,
-    "cam_angvel": compute_cam_angvel(R_w2c),
-    "f_imgseq": vit_features,
-}}
+
+bbx_xys_list = [
+    get_bbx_xys_from_xyxy(
+        torch.from_numpy(np.asarray(tr["bbx_xyxy"], dtype=np.float32)),
+        base_enlarge=1.2,
+    ).float()
+    for tr in selected_tracks
+]
+
+# Run VitPose and ViT feature extractors sequentially to keep T4 VRAM peak equal to 1-person mode
+vitpose_extractor = VitPoseExtractor()
+kp2d_list = []
+for bbx_xys_t in bbx_xys_list:
+    kp2d_list.append(vitpose_extractor.extract(str(dst_vid), bbx_xys_t))
+    torch.cuda.empty_cache()
+del vitpose_extractor
+torch.cuda.empty_cache()
+
+vit_feature_extractor = Extractor()
+per_actor_inputs = []
+for bbx_xys_t, kp2d_t in zip(bbx_xys_list, kp2d_list):
+    f_imgseq_t = vit_feature_extractor.extract_video_features(str(dst_vid), bbx_xys_t)
+    torch.cuda.empty_cache()
+    per_actor_inputs.append(
+        {{
+            "length": torch.tensor(length),
+            "bbx_xys": bbx_xys_t,
+            "kp2d": kp2d_t,
+            "K_fullimg": K_fullimg,
+            "cam_angvel": cam_angvel,
+            "f_imgseq": f_imgseq_t,
+        }}
+    )
+del vit_feature_extractor
+torch.cuda.empty_cache()
 
 model = instantiate(cfg.model, _recursive_=False)
 model.load_pretrained_model(cfg.ckpt_path)
 model = model.eval().cuda()
-pred = detach_to_cpu(model.predict(data, static_cam=effective_static_cam))
+
+actor_preds = []
+for ai, data_k in enumerate(per_actor_inputs):
+    pred_k = detach_to_cpu(model.predict(data_k, static_cam=effective_static_cam))
+    actor_preds.append(pred_k)
+    print(f"[GVHMR] Actor {{ai}} inference complete.", flush=True)
 
 out_pt = Path("/content/hmr4d_results.pt")
-torch.save(pred, out_pt)
-print("[GVHMR] Saved", out_pt, "keys:", list(pred["smpl_params_global"].keys()), flush=True)
+if len(actor_preds) == 1:
+    out_payload = actor_preds[0]
+    out_payload["motionlock_track"] = {{
+        "track_id": int(selected_tracks[0]["track_id"]),
+        "bbx_xyxy": selected_tracks[0]["bbx_xyxy"],
+        "valid_mask": selected_tracks[0]["valid_mask"],
+        "coverage": float(selected_tracks[0]["coverage"]),
+        "area_sum": float(selected_tracks[0]["area_sum"]),
+    }}
+    torch.save(out_payload, out_pt)
+    print("[GVHMR] Saved single-actor", out_pt, "keys:", list(out_payload["smpl_params_global"].keys()), flush=True)
+else:
+    actor_records = []
+    for ai, (tr, pred_k) in enumerate(zip(selected_tracks, actor_preds)):
+        actor_records.append(
+            {{
+                "actor_idx": ai,
+                "track_id": int(tr["track_id"]),
+                "bbx_xyxy": tr["bbx_xyxy"],
+                "valid_mask": tr["valid_mask"],
+                "coverage": float(tr["coverage"]),
+                "area_sum": float(tr["area_sum"]),
+                "median_cx": float(tr["median_cx"]),
+                "smpl_params_global": pred_k["smpl_params_global"],
+                "smpl_params_incam": pred_k["smpl_params_incam"],
+                "K_fullimg": pred_k.get("K_fullimg", K_fullimg.cpu()),
+            }}
+        )
+    primary_idx = max(range(len(actor_records)), key=lambda i: (actor_records[i]["coverage"], actor_records[i]["area_sum"]))
+    bundle = {{
+        "multi_person": True,
+        "n_actors": len(actor_records),
+        "primary_actor_idx": int(primary_idx),
+        "K_fullimg": K_fullimg.cpu(),
+        "actors": actor_records,
+        # Top-level legacy aliases (primary actor) so single-person tools never break
+        "smpl_params_global": actor_records[primary_idx]["smpl_params_global"],
+        "smpl_params_incam": actor_records[primary_idx]["smpl_params_incam"],
+    }}
+    torch.save(bundle, out_pt)
+    print(f"[GVHMR] Saved multi-actor ({{len(actor_records)}} actors, primary=a{{primary_idx}})", out_pt, flush=True)
 '''
     with open("/content/run_gvhmr_infer.py", "w", encoding="utf-8") as f:
         f.write(infer_py)
