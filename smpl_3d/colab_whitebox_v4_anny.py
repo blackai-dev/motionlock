@@ -271,6 +271,56 @@ def cervical_anatomy_barrier_loss(R_neck, R_head):
     return (p_fwd + p_bwd + p_roll + p_up + p_yaw + p_each).mean()
 
 
+def spine_anatomy_barrier_loss(R_sp1, R_sp2, R_sp3):
+    """
+    Anatomical lumbar+thoracic spine (spine1 + spine2 + spine3) axial-twist & cone ROM barrier
+    in SMPL-X local bone frame (+X = left, +Y = up, +Z = forward).
+    Works on both PyTorch tensors and NumPy arrays of shape (..., 3, 3).
+
+    Uses exact swing-twist decomposition around +Y:
+        theta_twist = atan2(R[..., 0, 2] - R[..., 2, 0], R[..., 0, 0] + R[..., 2, 2])
+    so natural forward bowing (pitch) or side bending (roll) never false-triggers the twist bound,
+    while preventing >38 deg side-profile shoulder-vs-pelvis counter-twist snaps.
+    """
+    is_np = isinstance(R_sp1, np.ndarray)
+    if is_np:
+        R_sp = R_sp1 @ R_sp2 @ R_sp3
+        tw = np.abs(np.arctan2(R_sp[..., 0, 2] - R_sp[..., 2, 0], R_sp[..., 0, 0] + R_sp[..., 2, 2]))
+        p_twist = np.maximum(0.0, tw - math.radians(38.0)) ** 2
+        p_each = 0.0
+        for Rj in (R_sp1, R_sp2, R_sp3):
+            tw_j = np.abs(np.arctan2(Rj[..., 0, 2] - Rj[..., 2, 0], Rj[..., 0, 0] + Rj[..., 2, 2]))
+            tr_j = 0.5 * (Rj[..., 0, 0] + Rj[..., 1, 1] + Rj[..., 2, 2] - 1.0)
+            p_each = p_each + np.maximum(0.0, tw_j - math.radians(18.0)) ** 2 + np.maximum(0.0, 0.88 - tr_j) ** 2
+        return float(np.mean(p_twist + p_each))
+
+    import torch
+    import torch.nn.functional as F
+
+    R_sp = torch.matmul(torch.matmul(R_sp1, R_sp2), R_sp3)
+    tw = torch.abs(torch.atan2(R_sp[..., 0, 2] - R_sp[..., 2, 0], R_sp[..., 0, 0] + R_sp[..., 2, 2]))
+    p_twist = F.relu(tw - math.radians(38.0)) ** 2
+    p_each = torch.zeros_like(p_twist)
+    for Rj in (R_sp1, R_sp2, R_sp3):
+        tw_j = torch.abs(torch.atan2(Rj[..., 0, 2] - Rj[..., 2, 0], Rj[..., 0, 0] + Rj[..., 2, 2]))
+        tr_j = 0.5 * (Rj[..., 0, 0] + Rj[..., 1, 1] + Rj[..., 2, 2] - 1.0)
+        p_each = p_each + F.relu(tw_j - math.radians(18.0)) ** 2 + F.relu(0.88 - tr_j) ** 2
+    return (p_twist + p_each).mean()
+
+
+def _parse_bool_flag(val, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    s = str(val).strip().lower()
+    if s in ("1", "true", "yes", "on"):
+        return True
+    if s in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
 def decompose_gvhmr_world_and_extrinsics(
     R_go_gl: np.ndarray,
     tr_gl: np.ndarray,
@@ -278,11 +328,18 @@ def decompose_gvhmr_world_and_extrinsics(
     tr_in: np.ndarray,
     J0_rest: np.ndarray,
     z_shift_t: Optional[np.ndarray] = None,
+    static_cam: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
     """
     Exact closed-form GVHMR global <-> incam extrinsic decomposition (§1.1-1.2).
     Supports per-frame vertical pre-grounding shift `z_shift_t` (scalar or shape (T,))
     while preserving 100% exact 2D/3D camera projection identity on every frame.
+
+    When `static_cam=True`, locks the shared camera pose to a single constant zero-roll
+    tripod pose derived from the clip median/SVD-mean of (R_w2c, t_w2c) and derives
+    (R_go_W, tr_W) directly from incam (R_go_in, tr_in) through that constant camera.
+    This eliminates GVHMR global-velocity SLAM drift/snaps while keeping 100% exact
+    2D/3D camera projection identity.
     """
     R_gl = np.asarray(R_go_gl, dtype=np.float64)
     R_in = np.asarray(R_go_in, dtype=np.float64)
@@ -295,6 +352,44 @@ def decompose_gvhmr_world_and_extrinsics(
     t_w2c = (j0[None, :] + t_in) - np.einsum("tab,tb->ta", R_w2c, j0[None, :] + t_gl)
 
     M0 = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+    if static_cam:
+        U_r, _, Vt_r = np.linalg.svd(R_w2c.mean(axis=0))
+        R_w2c_const = U_r @ Vt_r
+        if np.linalg.det(R_w2c_const) < 0.0:
+            U_r[:, -1] *= -1.0
+            R_w2c_const = U_r @ Vt_r
+        v_look = M0 @ (R_w2c_const.T @ np.array([0.0, 0.0, 1.0], dtype=np.float64))
+        psi0 = float(math.atan2(v_look[0], v_look[1]))
+        c_psi, s_psi = math.cos(psi0), math.sin(psi0)
+        Rz_psi0 = np.array([[c_psi, -s_psi, 0.0], [s_psi, c_psi, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        M_g2w = Rz_psi0 @ M0
+
+        R_cw_0 = R_w2c_const @ M_g2w.T
+        fwd = R_cw_0[2] / max(float(np.linalg.norm(R_cw_0[2])), 1e-12)
+        w_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        right = np.cross(fwd, w_up)
+        if float(np.linalg.norm(right)) > 1e-8:
+            right /= float(np.linalg.norm(right))
+            down = np.cross(fwd, right)
+            down /= max(float(np.linalg.norm(down)), 1e-12)
+            R_cw_0 = np.stack([right, down, fwd], axis=0)
+
+        t_w2c_frames = (j0[None, :] + t_in) - np.einsum("ab,tb->ta", R_w2c_const, j0[None, :] + t_gl)
+        t_cw_0 = np.median(t_w2c_frames, axis=0)
+
+        R_c_from_W = np.broadcast_to(R_cw_0[None, :, :], (T_len, 3, 3)).copy()
+        R_go_W = np.einsum("ba,tbc->tac", R_cw_0, R_in)
+        tr_W = np.einsum("ba,tb->ta", R_cw_0, (j0[None, :] + t_in) - t_cw_0[None, :]) - j0[None, :]
+
+        if z_shift_t is None:
+            z_arr = np.zeros((T_len,), dtype=np.float64)
+        else:
+            z_arr = np.broadcast_to(np.asarray(z_shift_t, dtype=np.float64), (T_len,)).copy()
+        tr_W[:, 2] -= z_arr
+        z_vec = np.stack([np.zeros(T_len), np.zeros(T_len), z_arr], axis=-1)
+        t_c_from_W = t_cw_0[None, :] + np.einsum("tab,tb->ta", R_c_from_W, z_vec)
+        return R_go_W, tr_W, R_c_from_W, t_c_from_W, M_g2w, psi0
+
     cam_look_m0 = np.einsum("ab,tcb,c->ta", M0, R_w2c, np.array([0.0, 0.0, 1.0]))
     v_look = np.median(cam_look_m0[: min(120, T_len)], axis=0)
     psi0 = float(math.atan2(v_look[0], v_look[1]))
@@ -315,6 +410,102 @@ def decompose_gvhmr_world_and_extrinsics(
     z_vec = np.stack([np.zeros(T_len), np.zeros(T_len), z_arr], axis=-1)
     t_c_from_W = t_w2c + np.einsum("tab,tb->ta", R_c_from_W, z_vec)
     return R_go_W, tr_W, R_c_from_W, t_c_from_W, M_g2w, psi0
+
+
+def reanchor_npz_static_camera(
+    payload: dict,
+    ground_shared_floor: bool = True,
+) -> dict:
+    """
+    Re-anchor an exported Apache-2.0 ANNY NPZ payload onto a single constant zero-roll
+    static camera pose while preserving exact per-frame 2D/3D camera projection identity
+    (up to optional shared floor re-grounding).
+    """
+    out = {k: np.array(v, copy=True) for k, v in payload.items()}
+    if "cam_loc_anim" not in out or "cam_rot_anim" not in out:
+        return out
+
+    C_bl = np.asarray(out["cam_loc_anim"], dtype=np.float64)
+    R_bl = np.asarray(out["cam_rot_anim"], dtype=np.float64)
+    T_len = len(C_bl)
+    if T_len == 0:
+        return out
+
+    flip = np.diag([1.0, -1.0, -1.0])
+    R_cw = np.einsum("ab,tcb->tac", flip, R_bl)
+    t_cw = -np.einsum("tab,tb->ta", R_cw, C_bl)
+
+    U_r, _, Vt_r = np.linalg.svd(R_cw.mean(axis=0))
+    R0 = U_r @ Vt_r
+    if np.linalg.det(R0) < 0.0:
+        U_r[:, -1] *= -1.0
+        R0 = U_r @ Vt_r
+    fwd = R0[2] / max(float(np.linalg.norm(R0[2])), 1e-12)
+    w_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    right = np.cross(fwd, w_up)
+    if float(np.linalg.norm(right)) > 1e-8:
+        right /= float(np.linalg.norm(right))
+        down = np.cross(fwd, right)
+        down /= max(float(np.linalg.norm(down)), 1e-12)
+        R0 = np.stack([right, down, fwd], axis=0)
+    t0 = np.median(t_cw, axis=0)
+
+    def _xform_pts(pts: np.ndarray) -> np.ndarray:
+        arr = np.asarray(pts, dtype=np.float64)
+        if arr.ndim == 2:
+            pc = np.einsum("tab,tb->ta", R_cw, arr) + t_cw
+            return np.einsum("ba,tb->ta", R0, pc - t0[None, :]).astype(np.float32)
+        if arr.ndim == 3:
+            pc = np.einsum("tab,tvb->tva", R_cw, arr) + t_cw[:, None, :]
+            return np.einsum("ba,tvb->tva", R0, pc - t0[None, None, :]).astype(np.float32)
+        if arr.ndim == 4:
+            res = np.empty_like(arr, dtype=np.float32)
+            for ai in range(arr.shape[0]):
+                pc = np.einsum("tab,tvb->tva", R_cw, arr[ai]) + t_cw[:, None, :]
+                res[ai] = np.einsum("ba,tvb->tva", R0, pc - t0[None, None, :]).astype(np.float32)
+            return res
+        return pts
+
+    for key in ("verts", "root_traj", "bodykun_joints", "actors_verts", "actors_bodykun_joints"):
+        if key in out:
+            out[key] = _xform_pts(out[key])
+    if "actors_root_traj" in out:
+        ar = np.asarray(out["actors_root_traj"], dtype=np.float64)
+        ar_new = np.empty_like(ar, dtype=np.float32)
+        for ai in range(ar.shape[0]):
+            ar_new[ai] = _xform_pts(ar[ai])
+        out["actors_root_traj"] = ar_new
+
+    R_cw_new = np.broadcast_to(R0[None, :, :], (T_len, 3, 3)).copy()
+    t_cw_new = np.broadcast_to(t0[None, :], (T_len, 3)).copy()
+
+    if ground_shared_floor:
+        z_lift = None
+        if "actors_verts" in out:
+            av = out["actors_verts"]
+            vm = out.get("actors_valid_mask", None)
+            min_z_per_actor = av[:, :, :, 2].min(axis=2)  # (N, T)
+            if vm is not None and vm.shape == min_z_per_actor.shape:
+                masked = np.where(vm, min_z_per_actor, np.inf)
+                valid_any = vm.any(axis=0)
+                min_z_t = np.where(valid_any, masked.min(axis=0), min_z_per_actor.min(axis=0))
+            else:
+                min_z_t = min_z_per_actor.min(axis=0)
+            z_lift = float(np.percentile(min_z_t, 5.0))
+        elif "verts" in out:
+            z_lift = float(np.percentile(out["verts"][:, :, 2].min(axis=1), 5.0))
+
+        if z_lift is not None and abs(z_lift) > 1e-6:
+            for key in ("verts", "root_traj", "bodykun_joints", "actors_verts", "actors_root_traj", "actors_bodykun_joints"):
+                if key in out:
+                    out[key][..., 2] -= np.float32(z_lift)
+            z_vec = np.broadcast_to(np.array([[0.0, 0.0, z_lift]], dtype=np.float64), (T_len, 3))
+            t_cw_new = t_cw_new + np.einsum("tab,tb->ta", R_cw_new, z_vec)
+
+    C_new, R_new = extrinsics_to_blender_camera(R_cw_new, t_cw_new)
+    out["cam_loc_anim"] = C_new
+    out["cam_rot_anim"] = R_new
+    return out
 
 
 def extrinsics_to_blender_camera(R_cw: np.ndarray, t_cw: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -1331,8 +1522,9 @@ def _run_multi_person_pipeline(
     tr_in_p = pa["incam"]["transl"][:T].float().numpy().astype(np.float64)
     R_bp_0_p = roma.rotvec_to_rotmat(pa["globp"]["body_pose"][:T, :63].float().reshape(T, 21, 3).to(device=device, dtype=dtype))
 
+    static_cam = _parse_bool_flag(getattr(args, "static_cam", "1"), default=True)
     R_go_W_raw_p, tr_W_raw_p, R_c_W_raw, t_c_W_raw, _, psi0 = decompose_gvhmr_world_and_extrinsics(
-        R_go_gl_p, tr_gl_p, R_go_in_p, tr_in_p, J0_p, z_shift_t=None
+        R_go_gl_p, tr_gl_p, R_go_in_p, tr_in_p, J0_p, z_shift_t=None, static_cam=static_cam
     )
 
     # Evaluate raw world soles across ALL actors in this shared world to compute ONE shared floor z0
@@ -1368,13 +1560,23 @@ def _run_multi_person_pipeline(
     z0_shared = float(np.percentile(np.concatenate(all_raw_sole_z, axis=0), 5.0))
     z_total_t = np.full((T,), z0_shared, dtype=np.float64)
     _, _, R_c_from_W0, t_c_from_W0, _, _ = decompose_gvhmr_world_and_extrinsics(
-        R_go_gl_p, tr_gl_p, R_go_in_p, tr_in_p, J0_p, z_shift_t=z_total_t
+        R_go_gl_p, tr_gl_p, R_go_in_p, tr_in_p, J0_p, z_shift_t=z_total_t, static_cam=static_cam
     )
-    print(f"[SharedWorld] psi0={math.degrees(psi0):.2f} deg, shared floor z0={z0_shared:.4f}m across {n_actors} actors", flush=True)
+    print(
+        f"[SharedWorld] psi0={math.degrees(psi0):.2f} deg, shared floor z0={z0_shared:.4f}m "
+        f"across {n_actors} actors (static_cam={static_cam})",
+        flush=True,
+    )
 
-    cut_windows = detect_camera_cuts(t_c_from_W0, str(args.camera_cut_window))
-    print(f"[CameraSmooth] Detected cut_windows={cut_windows} (env={args.camera_cut_window})", flush=True)
-    R_cw_sm_np, t_cw_sm_np = smooth_camera_extrinsics(R_c_from_W0, t_c_from_W0, cut_windows=cut_windows)
+    if static_cam:
+        cut_windows = []
+        R_cw_sm_np = R_c_from_W0.astype(np.float32)
+        t_cw_sm_np = t_c_from_W0.astype(np.float32)
+        print("[CameraSmooth] static_cam=True -> locked constant zero-roll tripod extrinsics (cam_t_delta frozen)", flush=True)
+    else:
+        cut_windows = detect_camera_cuts(t_c_from_W0, str(args.camera_cut_window))
+        print(f"[CameraSmooth] Detected cut_windows={cut_windows} (env={args.camera_cut_window})", flush=True)
+        R_cw_sm_np, t_cw_sm_np = smooth_camera_extrinsics(R_c_from_W0, t_c_from_W0, cut_windows=cut_windows)
     R_cw_t = torch.from_numpy(R_cw_sm_np).to(device=device, dtype=dtype)
     t_cw_base_t = torch.from_numpy(t_cw_sm_np).to(device=device, dtype=dtype)
 
@@ -1418,9 +1620,11 @@ def _run_multi_person_pipeline(
     torso_pair_mask[n_arm_1 + 15, [3, 6]] = 0.25
     om_thresh_22 = torch.full((1, 22), 0.38 * s_fps, device=device, dtype=dtype)
     om_thresh_22[:, [18, 19, 20, 21]] = 0.62 * s_fps
+    om_thresh_22[:, [3, 6, 9]] = 0.22 * s_fps
     om_thresh_22[:, [12, 15]] = 0.16 * s_fps
     al_thresh_22 = torch.full((1, 22), 0.32 * s_fps2, device=device, dtype=dtype)
     al_thresh_22[:, [18, 19, 20, 21]] = 0.55 * s_fps2
+    al_thresh_22[:, [3, 6, 9]] = 0.16 * s_fps2
     al_thresh_22[:, [12, 15]] = 0.12 * s_fps2
     jd2_thresh_22 = torch.full((1, 22), 0.040 * s_fps2, device=device, dtype=dtype)
     jd2_thresh_22[:, [18, 19, 20, 21]] = 0.105 * s_fps2
@@ -1513,7 +1717,8 @@ def _run_multi_person_pipeline(
         tr_w_var = torch.from_numpy(tr_W_init_a.astype(np.float32)).to(device).clone().requires_grad_(True)
         z_L_var = torch.zeros((T, 10), device=device, dtype=dtype, requires_grad=True)
         z_R_var = torch.zeros((T, 10), device=device, dtype=dtype, requires_grad=True)
-        cam_t_delta = torch.zeros((T, 3), device=device, dtype=dtype, requires_grad=is_primary)
+        opt_cam = is_primary and (not static_cam)
+        cam_t_delta = torch.zeros((T, 3), device=device, dtype=dtype, requires_grad=opt_cam)
 
         R_go_ref = R_go_W_init.detach()
         R_bp_ref = R_bp_0_a.detach()
@@ -1525,6 +1730,7 @@ def _run_multi_person_pipeline(
             prior_w_bp[:, leg_j] = leg_prior_t
         for arm_j in [15, 16, 17, 18, 19, 20]:
             prior_w_bp[:, arm_j] = 0.004 * (1.0 - arm_bad)
+        prior_w_bp[:, [2, 5, 8]] = 0.045
         prior_w_bp[:, [11, 14]] = 0.045
         prior_w_bp[:, [12, 13]] = 0.055
 
@@ -1547,7 +1753,7 @@ def _run_multi_person_pipeline(
             {"params": [tr_w_var], "lr": 0.008},
             {"params": [z_L_var, z_R_var], "lr": 0.035},
         ]
-        if is_primary:
+        if opt_cam:
             param_groups.append({"params": [cam_t_delta], "lr": 0.004})
         optimizer = torch.optim.Adam(param_groups)
         N_STEPS_S2 = 420
@@ -1557,7 +1763,7 @@ def _run_multi_person_pipeline(
             optimizer.zero_grad(set_to_none=True)
             Rg_w = roma.special_gramschmidt(go_w_6d.reshape(T, 3, 2))
             Rb_21 = roma.special_gramschmidt(bp_6d.reshape(T, 21, 3, 2))
-            t_cw_cur = (t_cw_base_t + cam_t_delta) if is_primary else t_cw_shared_opt_t
+            t_cw_cur = (t_cw_base_t + cam_t_delta) if opt_cam else t_cw_shared_opt_t
 
             J55, sole_6, tips_10, face_5, _, _ = fk_a(Rg_w, Rb_21, z_L_var, z_R_var, tr_w_var)
 
@@ -1694,6 +1900,7 @@ def _run_multi_person_pipeline(
             alpha = omega[1:] - omega[:-1]
             j_rot_lam = torch.ones((1, 22), device=device, dtype=dtype)
             j_rot_lam[:, [1, 2, 4, 5]] = 1.8
+            j_rot_lam[:, [3, 6, 9]] = 2.0
             j_rot_lam[:, [12, 15]] = 2.6
             j_rot_lam[:, [18, 19, 20, 21]] = 1.6
             j_rot_lam[:, [7, 8, 10, 11]] = 1.5
@@ -1706,7 +1913,7 @@ def _run_multi_person_pipeline(
             loss_j_pop = charbonnier_norm(J22_d2, eps=0.004 * s_fps2).mean()
             loss_j_hinge = (F.relu(torch.linalg.norm(J22_d2, dim=-1) - jd2_thresh_22) ** 2).mean()
 
-            if is_primary:
+            if opt_cam:
                 cam_d2 = t_cw_cur[2:] - 2.0 * t_cw_cur[1:-1] + t_cw_cur[:-2]
                 loss_cam_tr = (cam_d2_gate * (cam_d2**2)).mean() + 0.12 * (cam_t_delta**2).mean()
             else:
@@ -1720,6 +1927,7 @@ def _run_multi_person_pipeline(
             Rb_k = Rb_21[:, [3, 4]]
             loss_knee_anat = (F.relu(-0.04 - Rb_k[:, :, 2, 1]) ** 2).mean() + (F.relu(0.94 - Rb_k[:, :, 0, 0]) ** 2).mean()
             loss_neck_anat = cervical_anatomy_barrier_loss(Rb_21[:, 11], Rb_21[:, 14])
+            loss_spine_anat = spine_anatomy_barrier_loss(Rb_21[:, 2], Rb_21[:, 5], Rb_21[:, 8])
 
             sh_mid_s2 = (0.5 * (J55[:, 16] + J55[:, 17])).detach()
             head_up_s2 = ((J55[:, 15] - sh_mid_s2) * t_up_d).sum(dim=-1)
@@ -1759,6 +1967,7 @@ def _run_multi_person_pipeline(
                 + 2.0 * loss_ang_limit
                 + 35.0 * loss_knee_anat
                 + 65.0 * loss_neck_anat
+                + 55.0 * loss_spine_anat
                 + 180.0 * loss_chin_clear
                 + 0.05 * loss_neck_neutral
             )
@@ -1775,7 +1984,7 @@ def _run_multi_person_pipeline(
                     flush=True,
                 )
 
-        if is_primary:
+        if opt_cam:
             t_cw_shared_opt_t = (t_cw_base_t + cam_t_delta).detach()
 
         # Stage 3: 65/35 Forearm Swing-Twist + World LBS for actor ai
@@ -2128,7 +2337,11 @@ def _run_multi_person_pipeline(
             flush=True,
         )
 
-    total_native_z = (native_floor_off - lift_applied).astype(np.float32)
+    total_native_z = (
+        np.full((T,), native_floor_off, dtype=np.float32)
+        if static_cam
+        else (native_floor_off - lift_applied).astype(np.float32)
+    )
     z_vec_native = np.stack([np.zeros(T, dtype=np.float32), np.zeros(T, dtype=np.float32), total_native_z], axis=-1)
     t_cw_final_np = t_cw_scaled_np + np.einsum("tab,tb->ta", R_cw_sm_np, z_vec_native)
     C_bl_anim, R_bl_anim = extrinsics_to_blender_camera(R_cw_sm_np, t_cw_final_np)
@@ -2558,8 +2771,9 @@ def main() -> None:
     R_go_in = roma.rotvec_to_rotmat(go_in_rv).numpy().astype(np.float64)
 
     # First pass (z_shift=0) to evaluate initial world sole height z0 & optional non-airborne drift
-    R_go_W_raw, tr_W_raw, _, _, M_g2w, psi0 = decompose_gvhmr_world_and_extrinsics(
-        R_go_gl, tr_gl_np, R_go_in, tr_in_np, J0_rest_np, z_shift_t=None
+    static_cam = _parse_bool_flag(getattr(args, "static_cam", "1"), default=True)
+    R_go_W_raw, tr_W_raw, R_c_W_raw, t_c_W_raw, M_g2w, psi0 = decompose_gvhmr_world_and_extrinsics(
+        R_go_gl, tr_gl_np, R_go_in, tr_in_np, J0_rest_np, z_shift_t=None, static_cam=static_cam
     )
     R_bp_0_t = roma.rotvec_to_rotmat(bp_gl_rv.to(device=device, dtype=dtype))
     z_zero = torch.zeros((T, 10), device=device, dtype=dtype)
@@ -2575,7 +2789,7 @@ def main() -> None:
 
     z0 = float(np.percentile(sole_0_np[:, :, 2].min(axis=1), 5.0))
     excess_z_sm = np.zeros((T,), dtype=np.float64)
-    if not allow_airborne:
+    if (not allow_airborne) and (not static_cam):
         excess_z = np.maximum(0.0, (sole_0_np[:, :, 2].min(axis=1) - z0) - 0.015)
         if excess_z.max() > 0.02:
             excess_z_sm = np.maximum(0.0, savgol_1d_np(excess_z, window_length=21, polyorder=2))
@@ -2584,22 +2798,35 @@ def main() -> None:
     # Second pass with total per-frame z_shift_t = z0 + excess_z_sm so camera extrinsics stay 100% consistent!
     z_total_t = z0 + excess_z_sm
     R_go_W0, tr_W_init_np, R_c_from_W0, t_c_from_W0, _, _ = decompose_gvhmr_world_and_extrinsics(
-        R_go_gl, tr_gl_np, R_go_in, tr_in_np, J0_rest_np, z_shift_t=z_total_t
+        R_go_gl, tr_gl_np, R_go_in, tr_in_np, J0_rest_np, z_shift_t=z_total_t, static_cam=static_cam
     )
     sole_init_np = sole_0_np.copy()
     sole_init_np[:, :, 2] -= z_total_t[:, None]
 
     # Verify projection identity across ALL frames (including pre-grounded frames!)
     p_check_cam = np.einsum("tab,tb->ta", R_c_from_W0, sole_init_np[:, 0]) + t_c_from_W0
-    R_w2c_chk = np.einsum("tab,tcb->tac", R_go_in, R_go_gl)
-    t_w2c_chk = (J0_rest_np[None, :] + tr_in_np) - np.einsum("tab,tb->ta", R_w2c_chk, J0_rest_np[None, :] + tr_gl_np)
-    p_check_orig = np.einsum("tab,tb->ta", R_w2c_chk, np.einsum("ba,tb->ta", M_g2w, sole_0_np[:, 0])) + t_w2c_chk
+    if static_cam:
+        p_check_orig = np.einsum("tab,tb->ta", R_c_W_raw, sole_0_np[:, 0]) + t_c_W_raw
+    else:
+        R_w2c_chk = np.einsum("tab,tcb->tac", R_go_in, R_go_gl)
+        t_w2c_chk = (J0_rest_np[None, :] + tr_in_np) - np.einsum("tab,tb->ta", R_w2c_chk, J0_rest_np[None, :] + tr_gl_np)
+        p_check_orig = np.einsum("tab,tb->ta", R_w2c_chk, np.einsum("ba,tb->ta", M_g2w, sole_0_np[:, 0])) + t_w2c_chk
     id_err = float(np.linalg.norm(p_check_cam - p_check_orig, axis=-1).max())
-    print(f"[WorldFrame] psi0={math.degrees(psi0):.2f} deg, z0={z0:.4f}m, max_all_frame_identity_err={id_err:.2e}m", flush=True)
+    print(
+        f"[WorldFrame] psi0={math.degrees(psi0):.2f} deg, z0={z0:.4f}m, "
+        f"max_all_frame_identity_err={id_err:.2e}m (static_cam={static_cam})",
+        flush=True,
+    )
 
-    cut_windows = detect_camera_cuts(t_c_from_W0, str(args.camera_cut_window))
-    print(f"[CameraSmooth] Detected cut_windows={cut_windows} (env={args.camera_cut_window})", flush=True)
-    R_cw_sm_np, t_cw_sm_np = smooth_camera_extrinsics(R_c_from_W0, t_c_from_W0, cut_windows=cut_windows)
+    if static_cam:
+        cut_windows = []
+        R_cw_sm_np = R_c_from_W0.astype(np.float32)
+        t_cw_sm_np = t_c_from_W0.astype(np.float32)
+        print("[CameraSmooth] static_cam=True -> locked constant zero-roll tripod extrinsics (cam_t_delta frozen)", flush=True)
+    else:
+        cut_windows = detect_camera_cuts(t_c_from_W0, str(args.camera_cut_window))
+        print(f"[CameraSmooth] Detected cut_windows={cut_windows} (env={args.camera_cut_window})", flush=True)
+        R_cw_sm_np, t_cw_sm_np = smooth_camera_extrinsics(R_c_from_W0, t_c_from_W0, cut_windows=cut_windows)
     R_cw_t = torch.from_numpy(R_cw_sm_np).to(device=device, dtype=dtype)
     t_cw_base_t = torch.from_numpy(t_cw_sm_np).to(device=device, dtype=dtype)
 
@@ -2648,7 +2875,7 @@ def main() -> None:
     tr_w_var = torch.from_numpy(tr_W_init_np.astype(np.float32)).to(device).clone().requires_grad_(True)
     z_L_var = torch.zeros((T, 10), device=device, dtype=dtype, requires_grad=True)
     z_R_var = torch.zeros((T, 10), device=device, dtype=dtype, requires_grad=True)
-    cam_t_delta = torch.zeros((T, 3), device=device, dtype=dtype, requires_grad=True)
+    cam_t_delta = torch.zeros((T, 3), device=device, dtype=dtype, requires_grad=(not static_cam))
 
     R_go_ref = R_go_W_init.detach()
     R_bp_ref = R_bp_0_t.detach()
@@ -2661,8 +2888,9 @@ def main() -> None:
         prior_w_bp[:, leg_j] = leg_prior_t
     for arm_j in [15, 16, 17, 18, 19, 20]:
         prior_w_bp[:, arm_j] = 0.004 * (1.0 - arm_bad)
-    # Keep cervical (neck j=12 -> idx 11, head j=15 -> idx 14) and collar (j=13,14 -> idx 12,13)
-    # anchored to GVHMR's stable upper-body prior so 2D noise never shrugs shoulders into the jaw or folds the neck.
+    # Keep lumbar/thoracic spine (j=3,6,9 -> idx 2,5,8), cervical (j=12,15 -> idx 11,14) and collar (j=13,14 -> idx 12,13)
+    # anchored to GVHMR's stable upper-body prior so 2D noise never shrugs shoulders, folds the neck, or snaps the waist.
+    prior_w_bp[:, [2, 5, 8]] = 0.045
     prior_w_bp[:, [11, 14]] = 0.045
     prior_w_bp[:, [12, 13]] = 0.055
 
@@ -2759,9 +2987,11 @@ def main() -> None:
     # Joint-split anti-teleport wall: tight on torso/legs/neck/head (kills depth flips & head whip), generous on elbows/wrists
     om_thresh_22 = torch.full((1, 22), 0.38 * s_fps, device=device, dtype=dtype)
     om_thresh_22[:, [18, 19, 20, 21]] = 0.62 * s_fps
+    om_thresh_22[:, [3, 6, 9]] = 0.22 * s_fps
     om_thresh_22[:, [12, 15]] = 0.16 * s_fps
     al_thresh_22 = torch.full((1, 22), 0.32 * s_fps2, device=device, dtype=dtype)
     al_thresh_22[:, [18, 19, 20, 21]] = 0.55 * s_fps2
+    al_thresh_22[:, [3, 6, 9]] = 0.16 * s_fps2
     al_thresh_22[:, [12, 15]] = 0.12 * s_fps2
     jd2_thresh_22 = torch.full((1, 22), 0.040 * s_fps2, device=device, dtype=dtype)
     jd2_thresh_22[:, [18, 19, 20, 21]] = 0.105 * s_fps2
@@ -2785,14 +3015,14 @@ def main() -> None:
     def softmin_z(z: torch.Tensor, tau: float = 0.005) -> torch.Tensor:
         return -tau * torch.logsumexp(-z / tau, dim=-1)
 
-    optimizer = torch.optim.Adam(
-        [
-            {"params": [go_w_6d, bp_6d], "lr": 0.022},
-            {"params": [tr_w_var], "lr": 0.008},
-            {"params": [z_L_var, z_R_var], "lr": 0.035},
-            {"params": [cam_t_delta], "lr": 0.004},
-        ]
-    )
+    param_groups = [
+        {"params": [go_w_6d, bp_6d], "lr": 0.022},
+        {"params": [tr_w_var], "lr": 0.008},
+        {"params": [z_L_var, z_R_var], "lr": 0.035},
+    ]
+    if not static_cam:
+        param_groups.append({"params": [cam_t_delta], "lr": 0.004})
+    optimizer = torch.optim.Adam(param_groups)
     N_STEPS_S2 = 420
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=N_STEPS_S2, eta_min=0.0008)
 
@@ -2800,7 +3030,7 @@ def main() -> None:
         optimizer.zero_grad(set_to_none=True)
         Rg_w = roma.special_gramschmidt(go_w_6d.reshape(T, 3, 2))
         Rb_21 = roma.special_gramschmidt(bp_6d.reshape(T, 21, 3, 2))
-        t_cw_cur = t_cw_base_t + cam_t_delta
+        t_cw_cur = t_cw_base_t if static_cam else (t_cw_base_t + cam_t_delta)
 
         J55, sole_6, tips_10, face_5, _, _ = fk_world_55(Rg_w, Rb_21, z_L_var, z_R_var, tr_w_var)
 
@@ -2963,6 +3193,7 @@ def main() -> None:
         alpha = omega[1:] - omega[:-1]
         j_rot_lam = torch.ones((1, 22), device=device, dtype=dtype)
         j_rot_lam[:, [1, 2, 4, 5]] = 1.8
+        j_rot_lam[:, [3, 6, 9]] = 2.0
         j_rot_lam[:, [12, 15]] = 2.6
         j_rot_lam[:, [18, 19, 20, 21]] = 1.6
         j_rot_lam[:, [7, 8, 10, 11]] = 1.5
@@ -2975,8 +3206,11 @@ def main() -> None:
         loss_j_pop = charbonnier_norm(J22_d2, eps=0.004 * s_fps2).mean()
         loss_j_hinge = (F.relu(torch.linalg.norm(J22_d2, dim=-1) - jd2_thresh_22) ** 2).mean()
 
-        cam_d2 = t_cw_cur[2:] - 2.0 * t_cw_cur[1:-1] + t_cw_cur[:-2]
-        loss_cam_tr = (cam_d2_gate * (cam_d2**2)).mean() + 0.12 * (cam_t_delta**2).mean()
+        if static_cam:
+            loss_cam_tr = torch.zeros((), device=device, dtype=dtype)
+        else:
+            cam_d2 = t_cw_cur[2:] - 2.0 * t_cw_cur[1:-1] + t_cw_cur[:-2]
+            loss_cam_tr = (cam_d2_gate * (cam_d2**2)).mean() + 0.12 * (cam_t_delta**2).mean()
 
         loss_prior = (prior_w_bp[:, :, None, None] * ((Rb_21 - R_bp_ref) ** 2)).mean() + 0.015 * (
             (Rg_w - R_go_ref) ** 2
@@ -2987,8 +3221,9 @@ def main() -> None:
         loss_ang_limit = (F.relu(-0.55 - 0.5 * (Rb_trace - 1.0)) ** 2).mean()
         Rb_k = Rb_21[:, [3, 4]]
         loss_knee_anat = (F.relu(-0.04 - Rb_k[:, :, 2, 1]) ** 2).mean() + (F.relu(0.94 - Rb_k[:, :, 0, 0]) ** 2).mean()
-        # Cervical spine (neck j=12 -> idx 11, head j=15 -> idx 14) anatomical ROM barrier + chin-above-chest clearance
+        # Cervical (neck j=12 -> idx 11, head j=15 -> idx 14) + lumbar/thoracic spine (j=3,6,9 -> idx 2,5,8) ROM barriers
         loss_neck_anat = cervical_anatomy_barrier_loss(Rb_21[:, 11], Rb_21[:, 14])
+        loss_spine_anat = spine_anatomy_barrier_loss(Rb_21[:, 2], Rb_21[:, 5], Rb_21[:, 8])
         # Direct 3D head-to-shoulder & head-to-neck-base clearance (rest SMPL-X: J15-sh_mid = +18.5cm up, +1.5cm ant;
         # J15-J12 = +16.2cm up, +2.1cm ant). Detach reference origins so clearance lifts the head, not the shoulders.
         sh_mid_s2 = (0.5 * (J55[:, 16] + J55[:, 17])).detach()
@@ -3030,6 +3265,7 @@ def main() -> None:
             + 2.0 * loss_ang_limit
             + 35.0 * loss_knee_anat
             + 65.0 * loss_neck_anat
+            + 55.0 * loss_spine_anat
             + 180.0 * loss_chin_clear
             + 0.05 * loss_neck_neutral
         )
@@ -3058,7 +3294,7 @@ def main() -> None:
     with torch.no_grad():
         Rg_opt = roma.special_gramschmidt(go_w_6d.reshape(T, 3, 2))
         Rb_opt = roma.special_gramschmidt(bp_6d.reshape(T, 21, 3, 2))
-        t_cw_opt = (t_cw_base_t + cam_t_delta).detach()
+        t_cw_opt = t_cw_base_t.detach() if static_cam else (t_cw_base_t + cam_t_delta).detach()
         tr_w_opt = tr_w_var.detach()
 
         J55_pre, _, _, _, R_hl_opt, R_hr_opt = fk_world_55(Rg_opt, Rb_opt, z_L_var.detach(), z_R_var.detach(), tr_w_opt)
@@ -3585,7 +3821,11 @@ def main() -> None:
         if bodykun_joints_w is not None:
             bodykun_joints_w[:, :, 2] += lift_applied[:, None]
 
-    total_native_z = (native_floor_off - lift_applied).astype(np.float32)
+    total_native_z = (
+        np.full((T,), native_floor_off, dtype=np.float32)
+        if static_cam
+        else (native_floor_off - lift_applied).astype(np.float32)
+    )
     z_vec_native = np.stack([np.zeros(T, dtype=np.float32), np.zeros(T, dtype=np.float32), total_native_z], axis=-1)
     t_cw_final_np = t_cw_scaled_np + np.einsum("tab,tb->ta", R_cw_sm_np, z_vec_native)
 

@@ -22,7 +22,9 @@ from smpl_3d.colab_whitebox_v4_anny import (
     compute_actor_ground_anchor_z,
     compute_shared_floor_dip_lift,
     decompose_gvhmr_world_and_extrinsics,
+    extrinsics_to_blender_camera,
     match_rtmpose_detections_to_tracks,
+    reanchor_npz_static_camera,
     rotvec_to_rotmat_np,
     sanitize_actor_world_trajectory,
     validate_apache2_anny_export_payload,
@@ -444,3 +446,88 @@ def test_actor_ground_anchor_z_grounds_closeup_float_and_preserves_visible_jump(
     # Full-body actor 1 brief 8-frame jump preserved near +25cm
     assert float(z1_after[28]) > 0.20
     assert float(z1_after.min()) >= -1e-5
+
+
+def test_reanchor_npz_static_camera_eliminates_camera_drift_and_preserves_2d_projection():
+    """Verify reanchor_npz_static_camera locks zero-roll tripod extrinsics and keeps exact 2D pixel projection."""
+    rng = np.random.default_rng(314)
+    N, T, V = 2, 24, 13718
+    W_vid, H_vid, fx, fy = 720.0, 1280.0, 1150.0, 1150.0
+    K = np.array([[fx, 0.0, W_vid * 0.5], [0.0, fy, H_vid * 0.5], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+    # Synthetic drifting/snapping camera (8 deg pitch+roll drift + 22cm snap at t=12)
+    M_base = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+    cam_drift = np.column_stack([np.linspace(-0.08, 0.06, T), np.linspace(-0.03, 0.04, T), np.linspace(0.05, -0.05, T)])
+    R_cw_drift = np.einsum("tab,bc->tac", rotvec_to_rotmat_np(cam_drift), M_base)
+    t_cw_drift = np.tile(np.array([0.02, 0.85, 3.20], dtype=np.float64), (T, 1))
+    t_cw_drift[12:, 0] += 0.22
+    t_cw_drift[:, 2] += np.linspace(-0.18, 0.18, T)
+    C_bl_drift, R_bl_drift = extrinsics_to_blender_camera(R_cw_drift, t_cw_drift)
+
+    # Build 2 actors smoothly standing in camera space so world-space verts carry the inverse camera snap
+    actors_verts = np.zeros((N, T, V, 3), dtype=np.float32)
+    actors_root = np.zeros((N, T, 3), dtype=np.float32)
+    actors_bk = np.zeros((N, T, 13, 3), dtype=np.float32)
+    base_cloud = rng.uniform(-0.20, 0.20, size=(V, 3)).astype(np.float64)
+    base_cloud[:, 2] = np.linspace(0.0, 1.68, V)
+    bk_base = rng.uniform(-0.18, 0.18, size=(13, 3)).astype(np.float64)
+    bk_base[:, 2] = np.linspace(0.10, 1.45, 13)
+
+    R_cam_ref = M_base
+    t_cam_ref = np.array([0.02, 0.85, 3.20], dtype=np.float64)
+    for ai, x_off in enumerate((-0.45, 0.45)):
+        root_true = np.column_stack([np.full(T, x_off), np.zeros(T), np.full(T, 0.90)])
+        v_true = base_cloud[None, :, :] + np.array([x_off, 0.0, 0.0])[None, None, :]
+        bk_true = bk_base[None, :, :] + np.array([x_off, 0.0, 0.0])[None, None, :]
+        # Map true world -> true camera -> drifting world
+        pc_v = np.einsum("ab,tvb->tva", R_cam_ref, v_true) + t_cam_ref[None, None, :]
+        pc_r = np.einsum("ab,tb->ta", R_cam_ref, root_true) + t_cam_ref[None, :]
+        pc_bk = np.einsum("ab,tvb->tva", R_cam_ref, bk_true) + t_cam_ref[None, None, :]
+        actors_verts[ai] = np.einsum("tba,tvb->tva", R_cw_drift, pc_v - t_cw_drift[:, None, :]).astype(np.float32)
+        actors_root[ai] = np.einsum("tba,tb->ta", R_cw_drift, pc_r - t_cw_drift).astype(np.float32)
+        actors_bk[ai] = np.einsum("tba,tvb->tva", R_cw_drift, pc_bk - t_cw_drift[:, None, :]).astype(np.float32)
+
+    payload = {
+        "verts": actors_verts[0].copy(),
+        "faces": np.zeros((27420, 3), dtype=np.int32),
+        "root_traj": actors_root[0].copy(),
+        "bodykun_joints": actors_bk[0].copy(),
+        "n_actors": np.array([N], dtype=np.int32),
+        "actors_verts": actors_verts,
+        "actors_root_traj": actors_root,
+        "actors_bodykun_joints": actors_bk,
+        "actors_valid_mask": np.ones((N, T), dtype=bool),
+        "cam_loc_anim": C_bl_drift,
+        "cam_rot_anim": R_bl_drift,
+        "cam_intrinsics": np.array([fx, fy, W_vid, H_vid], dtype=np.float32),
+        "fps": np.array([30.0], dtype=np.float32),
+    }
+
+    def _proj_2d(pay, pts_w):
+        flip = np.diag([1.0, -1.0, -1.0])
+        R_cw = np.einsum("ab,tcb->tac", flip, pay["cam_rot_anim"].astype(np.float64))
+        t_cw = -np.einsum("tab,tb->ta", R_cw, pay["cam_loc_anim"].astype(np.float64))
+        pc = np.einsum("tab,tvb->tva", R_cw, pts_w.astype(np.float64)) + t_cw[:, None, :]
+        uv = np.einsum("ab,tvb->tva", K, pc)
+        return uv[..., :2] / uv[..., 2:3]
+
+    uv_before = [_proj_2d(payload, payload["actors_bodykun_joints"][ai]) for ai in range(N)]
+    fixed = reanchor_npz_static_camera(payload, ground_shared_floor=True)
+    validate_apache2_anny_export_payload(fixed)
+
+    # Camera location and rotation must be 100% constant across all frames with zero horizon roll
+    assert float(np.max(np.abs(fixed["cam_loc_anim"] - fixed["cam_loc_anim"][0:1]))) < 1e-6
+    assert float(np.max(np.abs(fixed["cam_rot_anim"] - fixed["cam_rot_anim"][0:1]))) < 1e-6
+    # Blender camera +X (col 0) is OpenCV +X; zero roll => world-Z component == 0
+    assert abs(float(fixed["cam_rot_anim"][0, 2, 0])) < 1e-6
+
+    # Shared floor grounded near Z=0 and 22cm snap at t=11->12 completely eliminated
+    min_z_all = fixed["actors_verts"][:, :, :, 2].min(axis=(0, 2))
+    assert abs(float(np.percentile(min_z_all, 5.0))) < 1e-4
+    for ai in range(N):
+        step_after = float(np.max(np.linalg.norm(np.diff(fixed["actors_root_traj"][ai], axis=0), axis=-1)))
+        assert step_after < 1e-4
+        # Exact 2D pixel projection invariance (shared constant floor shift + constant camera keeps exact 2D pixels!)
+        uv_after = _proj_2d(fixed, fixed["actors_bodykun_joints"][ai])
+        assert float(np.max(np.abs(uv_after - uv_before[ai]))) < 1e-2
+

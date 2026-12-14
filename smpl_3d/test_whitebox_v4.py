@@ -236,3 +236,95 @@ def test_cervical_anatomy_barrier_allows_natural_pose_and_blocks_chin_burial_or_
     loss_roll = float(v4.cervical_anatomy_barrier_loss(_rot(2, 30.0), _rot(2, 30.0)))
     assert loss_roll > 0.15
 
+
+def test_decompose_gvhmr_static_cam_locks_camera_and_preserves_projection_identity():
+    """Verify static_cam=True locks zero-roll tripod extrinsics and preserves exact 3D incam identity despite global drift."""
+    rng = np.random.default_rng(2027)
+    T = 50
+    J0_rest = np.array([0.002, -0.31, 0.018], dtype=np.float64)
+
+    # True static camera looking slightly down along +Y_W (OpenCV +Z) with zero roll
+    M_base = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+    R_pitch = v4.rotvec_to_rotmat_np(np.array([[np.radians(-7.0), 0.0, 0.0]]))[0]
+    R_cam_true = R_pitch @ M_base
+    t_cam_true = np.array([0.04, 0.95, 3.10], dtype=np.float64)
+
+    # Smooth true actor motion in world space
+    t_ax = np.linspace(0.0, 1.0, T)
+    R_actor_true = v4.rotvec_to_rotmat_np(np.column_stack([0.08 * np.sin(6 * t_ax), 0.05 * np.cos(4 * t_ax), 1.8 * t_ax]))
+    tr_actor_true = np.column_stack([0.12 * np.sin(4 * t_ax), 0.18 * np.cos(3 * t_ax), np.full(T, 0.92)])
+
+    # Exact incam observations through the true static camera
+    R_go_in = np.einsum("ab,tbc->tac", R_cam_true, R_actor_true)
+    tr_in = np.einsum("ab,tb->ta", R_cam_true, J0_rest[None, :] + tr_actor_true) + t_cam_true[None, :] - J0_rest[None, :]
+
+    # Corrupt GVHMR global head with 10 deg pitch/roll drift + 40cm lateral SLAM snap at t=25
+    drift_rv = np.column_stack([np.linspace(0.0, 0.16, T), np.linspace(-0.08, 0.08, T), np.linspace(-0.05, 0.10, T)])
+    R_drift = v4.rotvec_to_rotmat_np(drift_rv)
+    R_go_gl = np.einsum("tab,tbc->tac", R_drift, R_actor_true)
+    tr_gl = tr_actor_true.copy()
+    tr_gl[25:, 0] += 0.40
+    tr_gl[:, 2] += np.linspace(0.0, 0.35, T)
+
+    # Constant floor offset z_shift -> camera must stay 100% constant, zero-roll, and exact in 3D incam space
+    z_const = np.full((T,), 0.12, dtype=np.float64)
+    R_go_W, tr_W, R_cw, t_cw, _, _ = v4.decompose_gvhmr_world_and_extrinsics(
+        R_go_gl, tr_gl, R_go_in, tr_in, J0_rest, z_shift_t=z_const, static_cam=True
+    )
+
+    assert float(np.max(np.abs(R_cw - R_cw[0:1]))) < 1e-12
+    assert float(np.max(np.abs(t_cw - t_cw[0:1]))) < 1e-12
+    # Zero horizon roll: camera +X (row 0) has zero world-Z component
+    assert np.allclose(R_cw[:, 0, 2], 0.0, atol=1e-12)
+
+    # Exact 3D camera-space identity for arbitrary body vertices on every frame
+    v_local = rng.normal(scale=0.5, size=(T, 3))
+    X_incam_direct = J0_rest[None, :] + tr_in + np.einsum("tab,tb->ta", R_go_in, v_local)
+    X_world = J0_rest[None, :] + tr_W + np.einsum("tab,tb->ta", R_go_W, v_local)
+    X_incam_via_W = np.einsum("tab,tb->ta", R_cw, X_world) + t_cw
+    assert float(np.max(np.linalg.norm(X_incam_via_W - X_incam_direct, axis=-1))) < 1e-6
+
+    # No 40cm phantom jump leaked into world root trajectory at t=24->25
+    max_step = float(np.max(np.linalg.norm(np.diff(tr_W, axis=0), axis=-1)))
+    assert max_step < 0.04
+
+
+def test_spine_anatomy_barrier_allows_bow_bend_natural_twist_and_blocks_excess_yaw():
+    """Verify lumbar+thoracic spine ROM barrier ignores pure pitch/roll bow/bend and blocks >38 deg axial counter-twist."""
+
+    def _rot_np(axis, deg):
+        rv = np.zeros((1, 3), dtype=np.float64)
+        rv[0, axis] = np.radians(deg)
+        return v4.rotvec_to_rotmat_np(rv)
+
+    eye = _rot_np(0, 0.0)
+    # 1. Neutral, 45 deg forward bow (15 deg x 3), 36 deg side bend (12 deg x 3), 33 deg distributed yaw (11 deg x 3) -> zero penalty
+    assert v4.spine_anatomy_barrier_loss(eye, eye, eye) == pytest.approx(0.0, abs=1e-12)
+    assert v4.spine_anatomy_barrier_loss(_rot_np(0, 15.0), _rot_np(0, 15.0), _rot_np(0, 15.0)) == pytest.approx(0.0, abs=1e-10)
+    assert v4.spine_anatomy_barrier_loss(_rot_np(2, 12.0), _rot_np(2, 12.0), _rot_np(2, 12.0)) == pytest.approx(0.0, abs=1e-10)
+    assert v4.spine_anatomy_barrier_loss(_rot_np(1, 11.0), _rot_np(1, 11.0), _rot_np(1, 11.0)) == pytest.approx(0.0, abs=1e-10)
+
+    # 2. Combined pitch + roll + moderate 30 deg yaw (swing-twist decoupled) -> still zero
+    R_combo = _rot_np(0, 12.0) @ _rot_np(2, 8.0) @ _rot_np(1, 10.0)
+    assert v4.spine_anatomy_barrier_loss(R_combo, R_combo, R_combo) == pytest.approx(0.0, abs=1e-10)
+
+    # 3. Excessive axial counter-twist (66 deg total = 22 deg x 3, and 105 deg snap = 35 deg x 3) -> strong penalty
+    loss_66 = v4.spine_anatomy_barrier_loss(_rot_np(1, 22.0), _rot_np(1, 22.0), _rot_np(1, 22.0))
+    loss_105 = v4.spine_anatomy_barrier_loss(_rot_np(1, 35.0), _rot_np(1, 35.0), _rot_np(1, 35.0))
+    assert loss_66 > 0.20
+    assert loss_105 > 1.50
+
+    # 4. Single-joint 30 deg twist snap (even with total < 38 deg) -> caught by per-joint twist + cone gate
+    loss_single = v4.spine_anatomy_barrier_loss(_rot_np(1, 30.0), eye, eye)
+    assert loss_single > 0.04
+
+    # 5. PyTorch parity check when torch is available
+    try:
+        import torch
+    except ImportError:
+        return
+    t_35 = torch.from_numpy(_rot_np(1, 35.0).astype(np.float32))
+    loss_105_t = float(v4.spine_anatomy_barrier_loss(t_35, t_35, t_35).item())
+    assert loss_105_t == pytest.approx(loss_105, rel=1e-4)
+
+
