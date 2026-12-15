@@ -630,6 +630,39 @@ def test_actor_ground_anchor_z_removes_static_backrow_hover_without_flattening_j
     assert float(z1_after[38]) > 0.17
 
 
+def test_actor_ground_anchor_z_removes_slow_midclip_drift_when_late_frames_touch_zero():
+    """Back-row actor drifting +2.5cm over 80% of clip while late frames touch Z=0 still grounds without flattening a jump."""
+    T, V = 160, 8
+    verts = np.zeros((2, T, V, 3), dtype=np.float32)
+    verts[0, :, :, 2] = 0.0
+    # Actor 1 hovers +2.5cm for frames 0..139, touches Z=0 only on 140..159 (defeats global p5!),
+    # plus a genuine 14-frame +20cm jump on frames 60..73.
+    verts[1, :140, :, 2] = 0.025
+    verts[1, 140:, :, 2] = 0.0
+    verts[1, 60:74, :, 2] = 0.025 + 0.20 * np.sin(np.linspace(0.0, np.pi, 14))[:, None]
+
+    valid_mask = np.ones((2, T), dtype=bool)
+    foot_vis = np.ones((2, T), dtype=bool)
+    dz = compute_actor_ground_anchor_z(
+        verts,
+        valid_mask,
+        foot_vis_mask=foot_vis,
+        allow_airborne=True,
+        max_float_m=0.025,
+        baseline_float_m=0.008,
+        rolling_window_frames=35,
+        rolling_percentile=15.0,
+        smooth_sigma=5.0,
+    )
+    z1_after = verts[1, :, 0, 2] + dz[1]
+    # Mid-clip +2.5cm hover eliminated cleanly (<3mm median) and zero floor clipping
+    assert float(np.median(z1_after[:50])) < 0.003
+    assert float(np.median(z1_after[85:130])) < 0.003
+    assert float(z1_after.min()) >= -1e-5
+    # Genuine +20cm jump apex preserved (>18cm)
+    assert float(z1_after[66:68].max()) > 0.18
+
+
 def test_stage4_loss_weights_prioritize_vertex_fidelity_over_temporal_damping():
     """Prevent Stage 4 linear Charbonnier smoothers from overwhelming quadratic loss_v (~3e-4)."""
     assert STAGE4_LOSS_WEIGHTS["v"] == 1.0

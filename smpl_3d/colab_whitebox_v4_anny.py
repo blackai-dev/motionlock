@@ -1340,13 +1340,16 @@ def compute_actor_ground_anchor_z(
     allow_airborne: bool = True,
     max_float_m: float = 0.08,
     baseline_float_m: float = 0.008,
+    rolling_window_frames: int = 35,
+    rolling_percentile: float = 15.0,
+    rolling_max_pull_m: float = 0.04,
     smooth_sigma: float = 4.0,
 ) -> np.ndarray:
     """Compute per-actor vertical ground-anchoring shift (N, T) to suppress false floating.
 
     - Always clamps negative dips (< 0) up to Z=0 per actor.
-    - Removes constant per-actor floor hover bias (5th-percentile min_z > ``baseline_float_m``
-      across valid frames, e.g. back-row dancer hovering 2-4cm above shared floor) while
+    - Removes slow per-actor floor hover drift (rolling lower-quantile baseline capped at
+      ``rolling_max_pull_m``, plus global 5th-percentile hover > ``baseline_float_m``) while
       preserving brief dynamic jumps on top of the actor's grounded baseline.
     - When an actor has no visible feet (close-up / waist-up shot, ``foot_vis_mask[ai, t] == False``)
       or ``allow_airborne == False``, smoothly pulls excessive floating (min_z > max_float_m, or > 0
@@ -1372,14 +1375,30 @@ def compute_actor_ground_anchor_z(
             # Grounded mode: anchor every frame smoothly to Z=0
             target_shift = -mz
         else:
-            # Remove constant per-actor baseline hover (e.g. back-row depth/pitch bias) without flattening jumps
+            # 1) Remove constant per-actor baseline hover (e.g. back-row depth/pitch bias)
             ref_z = mz[vm] if vm.any() else mz
             p5_z = float(np.percentile(ref_z, 5.0)) if ref_z.size > 0 else 0.0
             base_pull = -p5_z if p5_z > float(baseline_float_m) else 0.0
             mz_eff = mz + base_pull
 
-            # Airborne allowed: only pull down further when feet are unobservable (close-up) OR
-            # when floating is implausibly sustained (> max_float_m for >= 15 consecutive frames)
+            # 2) Remove slow per-actor vertical drift (e.g. back-row dancer hovering 1.5-3.5cm over
+            #    most of the clip while a few late frames touch Z=0, which defeats a global p5 check).
+            #    A ~1s rolling lower-quantile baseline tracks slow drift while staying ~0 on brief jumps.
+            drift_pull = np.zeros(t_len, dtype=np.float64)
+            win = int(rolling_window_frames)
+            if win >= 5 and t_len >= 5 and float(rolling_max_pull_m) > 0.0:
+                half = win // 2
+                pad_mz = np.pad(mz_eff, half, mode="edge")
+                roll_q = np.empty(t_len, dtype=np.float64)
+                q_val = float(np.clip(rolling_percentile, 0.0, 50.0))
+                for f in range(t_len):
+                    roll_q[f] = float(np.percentile(pad_mz[f : f + 2 * half + 1], q_val))
+                roll_hover = np.clip(roll_q, 0.0, float(rolling_max_pull_m))
+                drift_pull = -np.where(roll_hover > float(baseline_float_m) * 0.5, roll_hover, 0.0)
+                mz_eff = mz_eff + drift_pull
+
+            # 3) Airborne allowed: only pull down further when feet are unobservable (close-up) OR
+            #    when floating is implausibly sustained (> max_float_m for >= 15 consecutive frames)
             if foot_vis_mask is not None:
                 fvis = np.asarray(foot_vis_mask[ai], dtype=bool)[:t_len]
                 # Where feet are NOT visible in 2D, any height > 0 is monocular depth ambiguity -> ground it
@@ -1399,7 +1418,7 @@ def compute_actor_ground_anchor_z(
             if start is not None and (t_len - start) >= 15:
                 sustained[start:t_len] = True
             sustained_pull = np.where(sustained, -(mz_eff - float(max_float_m)), 0.0)
-            target_shift = base_pull + np.minimum(no_foot_pull, sustained_pull)
+            target_shift = base_pull + drift_pull + np.minimum(no_foot_pull, sustained_pull)
 
         # Smooth negative shifts (pull-downs) to prevent abrupt vertical snaps
         if t_len > 3 and smooth_sigma > 0.0:
