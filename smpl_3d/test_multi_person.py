@@ -17,10 +17,13 @@ from smpl_3d.blender_studio_anny import (
 )
 from smpl_3d.colab_extract_gvhmr import select_multi_person_tracks
 from smpl_3d.colab_whitebox_v4_anny import (
+    STAGE4_LOSS_WEIGHTS,
     _parse_gvhmr_actors,
     align_actor_incam_to_shared_world,
+    build_anny_stage4_vertex_weights,
     compute_actor_ground_anchor_z,
     compute_shared_floor_dip_lift,
+    compute_stage2_foot_contact_gates,
     decompose_gvhmr_world_and_extrinsics,
     extrinsics_to_blender_camera,
     match_rtmpose_detections_to_tracks,
@@ -530,4 +533,109 @@ def test_reanchor_npz_static_camera_eliminates_camera_drift_and_preserves_2d_pro
         # Exact 2D pixel projection invariance (shared constant floor shift + constant camera keeps exact 2D pixels!)
         uv_after = _proj_2d(fixed, fixed["actors_bodykun_joints"][ai])
         assert float(np.max(np.abs(uv_after - uv_before[ai]))) < 1e-2
+
+
+def test_compute_stage2_foot_contact_gates_removes_positive_actor_floor_bias():
+    """Back-row dancer starting +3.5cm above shared floor still gets active contact gates while true jump releases."""
+    T, K = 60, 6
+    sole = np.zeros((T, K, 3), dtype=np.float32)
+    # Standing stationary with +3.5cm monocular depth/pitch hover bias
+    sole[:, :, 2] = 0.035
+    # Brief 8-frame +25cm jump on frames 25..32
+    sole[25:33, :, 2] = 0.285
+    fvis = np.ones((T,), dtype=bool)
+    valid = np.ones((T,), dtype=bool)
+
+    c_tk, stance_w, bias = compute_stage2_foot_contact_gates(
+        sole, foot_vis_mask=fvis, allow_airborne=True, valid_mask=valid, fps=30.0
+    )
+    assert abs(bias - 0.035) < 1e-4
+    # Grounded stance frames (away from jump) must engage contact & stance strongly
+    assert float(c_tk[10].mean()) > 0.75
+    assert float(stance_w[10]) > 0.90
+    # True +25cm airborne jump must still release stance & contact gates
+    assert float(stance_w[28]) < 0.05
+    assert float(c_tk[28].max()) < 0.05
+
+
+def test_build_anny_stage4_vertex_weights_upweights_hands_and_preserves_mean():
+    """Stage 4 vertex weights emphasize hands (6x) & forearms (2x) while normalizing mean to 1.0."""
+    unique_ids = list(range(100))
+    bone_labels = ["spine01", "lowerarm02.L", "wrist.L", "finger2-1.R"]
+    joint_vertex_sets = [
+        list(range(0, 80)),    # torso/body -> 1x
+        list(range(80, 90)),   # forearm -> 2x
+        list(range(90, 95)),   # wrist -> 6x
+        list(range(95, 100)),  # finger -> 6x
+    ]
+    w = build_anny_stage4_vertex_weights(
+        unique_ids, joint_vertex_sets, bone_labels, hand_weight=6.0, arm_weight=2.0
+    )
+    assert w.shape == (100,)
+    assert abs(float(w.mean()) - 1.0) < 1e-5
+    np.testing.assert_allclose(w[90:100] / w[0:10], 6.0, rtol=1e-5)
+    np.testing.assert_allclose(w[80:90] / w[0:10], 2.0, rtol=1e-5)
+
+    # Also verify CUDA-like tensor inputs (cannot call __array__ without .detach().cpu())
+    class _FakeCudaTensor:
+        def __init__(self, arr):
+            self._arr = np.asarray(arr, dtype=np.int64)
+        def __len__(self):
+            return len(self._arr)
+        def __array__(self, dtype=None):
+            raise TypeError("can't convert cuda:0 device type tensor to numpy")
+        def detach(self):
+            return self
+        def cpu(self):
+            return self
+        def numpy(self):
+            return self._arr
+
+    w_cuda = build_anny_stage4_vertex_weights(
+        _FakeCudaTensor(unique_ids),
+        [_FakeCudaTensor(jv) for jv in joint_vertex_sets],
+        bone_labels,
+        hand_weight=6.0,
+        arm_weight=2.0,
+    )
+    np.testing.assert_allclose(w_cuda, w, rtol=1e-6)
+
+
+def test_actor_ground_anchor_z_removes_static_backrow_hover_without_flattening_jump():
+    """Secondary actor hovering +2.5cm baseline gets grounded to Z=0 while a brief +20cm jump is preserved."""
+    T, V = 80, 8
+    verts = np.zeros((2, T, V, 3), dtype=np.float32)
+    # Actor 0: front row already grounded at Z=0
+    verts[0, :, :, 2] = 0.0
+    # Actor 1: back row hovering +2.5cm baseline with +20cm 8-frame jump on frames 35..42
+    verts[1, :, :, 2] = 0.025
+    verts[1, 35:43, :, 2] = 0.225
+
+    valid_mask = np.ones((2, T), dtype=bool)
+    foot_vis = np.ones((2, T), dtype=bool)
+    dz = compute_actor_ground_anchor_z(
+        verts,
+        valid_mask,
+        foot_vis_mask=foot_vis,
+        allow_airborne=True,
+        max_float_m=0.025,
+        baseline_float_m=0.008,
+        smooth_sigma=2.0,
+    )
+    z1_after = verts[1, :, 0, 2] + dz[1]
+    # Static +2.5cm hover eliminated cleanly (grounded within <2mm) and no clipping below Z=0
+    assert float(np.median(z1_after[:30])) < 0.002
+    assert float(z1_after.min()) >= -1e-5
+    # Brief +20cm dynamic jump preserved
+    assert float(z1_after[38]) > 0.17
+
+
+def test_stage4_loss_weights_prioritize_vertex_fidelity_over_temporal_damping():
+    """Prevent Stage 4 linear Charbonnier smoothers from overwhelming quadratic loss_v (~3e-4)."""
+    assert STAGE4_LOSS_WEIGHTS["v"] == 1.0
+    assert STAGE4_LOSS_WEIGHTS["surf"] <= 0.02
+    assert STAGE4_LOSS_WEIGHTS["rot"] <= 0.002
+    assert STAGE4_LOSS_WEIGHTS["rt"] <= 0.03
+    assert STAGE4_LOSS_WEIGHTS["surf_hinge"] <= 8.0
+
 

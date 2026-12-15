@@ -1227,6 +1227,111 @@ def sanitize_actor_world_trajectory(
     return out
 
 
+STAGE4_LOSS_WEIGHTS: Dict[str, float] = {
+    "v": 1.0,
+    "pen": 250.0,
+    "contact": 80.0,
+    "stance": 100.0,
+    "skate": 45.0,
+    "rot": 0.0006,
+    "rot_hinge": 0.25,
+    "surf": 0.008,
+    "surf_hinge": 4.0,
+    "rt": 0.015,
+    "null_reg": 1e-5,
+}
+
+
+def compute_stage2_foot_contact_gates(
+    sole_init_w: np.ndarray,
+    *,
+    foot_vis_mask: Optional[np.ndarray] = None,
+    allow_airborne: bool = True,
+    valid_mask: Optional[np.ndarray] = None,
+    fps: float = 30.0,
+) -> Tuple[np.ndarray, np.ndarray, float]:
+    """Compute Stage 2 soft foot contact gates ``(c_tk_np, stance_w_np, floor_bias_m)``.
+
+    Subtracts positive per-actor initial floor hover bias (e.g. back-row dancer standing
+    2-4cm above shared floor z0 due to camera pitch/monocular depth) before evaluating
+    sole-height sigmoids so contact/stance losses stay active while true jumps still release.
+    """
+    sole = np.asarray(sole_init_w, dtype=np.float64)
+    if sole.ndim != 3 or sole.shape[2] != 3:
+        raise ValueError(f"Expected sole_init_w shape (T, K, 3), got {sole.shape}")
+    T, K = sole.shape[0], sole.shape[1]
+    sole_z0 = sole[:, :, 2]
+    min_sole_raw = sole_z0.min(axis=1)
+    vm = np.ones((T,), dtype=bool) if valid_mask is None else np.asarray(valid_mask, dtype=bool).ravel()[:T]
+    ref_z = min_sole_raw[vm] if vm.any() else min_sole_raw
+    floor_bias_m = max(0.0, float(np.percentile(ref_z, 5.0))) if ref_z.size > 0 else 0.0
+
+    sole_z_eff = sole_z0 - floor_bias_m
+    min_sole_eff = sole_z_eff.min(axis=1)
+    s_fps = 30.0 / max(12.0, float(fps))
+    sole_v0 = np.linalg.norm(np.diff(sole, axis=0, prepend=sole[:1]), axis=-1)
+    c_tk_raw = sigmoid_np((0.035 - sole_z_eff) / 0.010) * sigmoid_np((0.014 * s_fps - sole_v0) / (0.004 * s_fps))
+    c_tk_np = np.stack([medfilt_1d_np(c_tk_raw[:, k], kernel_size=5) for k in range(K)], axis=1).astype(np.float32)
+
+    if not allow_airborne:
+        stance_w_np = np.ones((T,), dtype=np.float32)
+    else:
+        st_sig = sigmoid_np((0.085 - min_sole_eff) / 0.015)
+        if foot_vis_mask is not None:
+            fvis = np.asarray(foot_vis_mask, dtype=bool).ravel()[:T]
+            stance_w_np = np.where(fvis, st_sig, np.maximum(0.65, st_sig)).astype(np.float32)
+        else:
+            stance_w_np = st_sig.astype(np.float32)
+    return c_tk_np, stance_w_np, floor_bias_m
+
+
+def build_anny_stage4_vertex_weights(
+    unique_ids: Sequence[int],
+    joint_vertex_sets: Sequence[Sequence[int]],
+    bone_labels: Sequence[str],
+    *,
+    hand_weight: float = 6.0,
+    arm_weight: float = 2.0,
+) -> np.ndarray:
+    """Build mean-normalized Stage 4 per-vertex weights emphasizing hands/fingers and forearms.
+
+    Hand/finger vertices account for <6% of SMPL-X surface vertices, so uniform MSE lets
+    temporal smoothers flatten expressive dance gestures. Upweighting hand/finger vertices
+    (6x) and distal forearm/wrist vertices (2x) preserves crisp hand poses and wrist snaps
+    while keeping mean weight == 1.0 so loss scales remain invariant.
+    """
+    def _to_int_array(seq) -> np.ndarray:
+        if hasattr(seq, "detach") and hasattr(seq, "cpu"):
+            seq = seq.detach().cpu().numpy()
+        return np.asarray(seq, dtype=np.int64).ravel()
+
+    u_ids = _to_int_array(unique_ids)
+    w = np.ones((u_ids.size,), dtype=np.float32)
+    if u_ids.size == 0:
+        return w
+    vid_to_pos = {int(vid): idx for idx, vid in enumerate(u_ids)}
+    hand_toks = ("hand", "wrist", "finger", "thumb", "metacarpal")
+    arm_toks = ("lowerarm", "forearm")
+    for jid, jverts in enumerate(joint_vertex_sets):
+        if jid >= len(bone_labels) or len(jverts) == 0:
+            continue
+        lbl = str(bone_labels[jid]).lower()
+        if any(tok in lbl for tok in hand_toks):
+            jw = float(hand_weight)
+        elif any(tok in lbl for tok in arm_toks):
+            jw = float(arm_weight)
+        else:
+            continue
+        for vid in _to_int_array(jverts):
+            pos = vid_to_pos.get(int(vid))
+            if pos is not None and jw > w[pos]:
+                w[pos] = jw
+    mean_w = float(w.mean())
+    if mean_w > 1e-8:
+        w = (w / mean_w).astype(np.float32)
+    return w
+
+
 def compute_actor_ground_anchor_z(
     actors_verts: np.ndarray,
     actors_valid_mask: Optional[np.ndarray] = None,
@@ -1234,11 +1339,15 @@ def compute_actor_ground_anchor_z(
     foot_vis_mask: Optional[np.ndarray] = None,
     allow_airborne: bool = True,
     max_float_m: float = 0.08,
+    baseline_float_m: float = 0.008,
     smooth_sigma: float = 4.0,
 ) -> np.ndarray:
     """Compute per-actor vertical ground-anchoring shift (N, T) to suppress false floating.
 
     - Always clamps negative dips (< 0) up to Z=0 per actor.
+    - Removes constant per-actor floor hover bias (5th-percentile min_z > ``baseline_float_m``
+      across valid frames, e.g. back-row dancer hovering 2-4cm above shared floor) while
+      preserving brief dynamic jumps on top of the actor's grounded baseline.
     - When an actor has no visible feet (close-up / waist-up shot, ``foot_vis_mask[ai, t] == False``)
       or ``allow_airborne == False``, smoothly pulls excessive floating (min_z > max_float_m, or > 0
       when allow_airborne is False) back toward Z=0 so actors do not hover like wire-fu.
@@ -1254,21 +1363,30 @@ def compute_actor_ground_anchor_z(
 
     for ai in range(n_actors):
         mz = min_z[ai]
+        vm = (
+            np.ones((t_len,), dtype=bool)
+            if actors_valid_mask is None
+            else np.asarray(actors_valid_mask[ai], dtype=bool).ravel()[:t_len]
+        )
         if not allow_airborne:
             # Grounded mode: anchor every frame smoothly to Z=0
             target_shift = -mz
         else:
-            # Airborne allowed: only pull down when feet are unobservable (close-up) OR
-            # when floating is implausibly sustained (> max_float_m for > 0.4s)
+            # Remove constant per-actor baseline hover (e.g. back-row depth/pitch bias) without flattening jumps
+            ref_z = mz[vm] if vm.any() else mz
+            p5_z = float(np.percentile(ref_z, 5.0)) if ref_z.size > 0 else 0.0
+            base_pull = -p5_z if p5_z > float(baseline_float_m) else 0.0
+            mz_eff = mz + base_pull
+
+            # Airborne allowed: only pull down further when feet are unobservable (close-up) OR
+            # when floating is implausibly sustained (> max_float_m for >= 15 consecutive frames)
             if foot_vis_mask is not None:
                 fvis = np.asarray(foot_vis_mask[ai], dtype=bool)[:t_len]
                 # Where feet are NOT visible in 2D, any height > 0 is monocular depth ambiguity -> ground it
-                no_foot_pull = np.where(~fvis, -np.maximum(0.0, mz), 0.0)
+                no_foot_pull = np.where(~fvis, -np.maximum(0.0, mz_eff), 0.0)
             else:
                 no_foot_pull = np.zeros(t_len, dtype=np.float64)
-            # Even with foot_vis=True, sustained hovering > max_float_m (> 12 consecutive frames)
-            # is monocular floor drift rather than a brief jump; cap excess smoothly.
-            high_mask = mz > float(max_float_m)
+            high_mask = mz_eff > float(max_float_m)
             sustained = np.zeros(t_len, dtype=bool)
             start = None
             for f in range(t_len):
@@ -1280,8 +1398,8 @@ def compute_actor_ground_anchor_z(
                     start = None
             if start is not None and (t_len - start) >= 15:
                 sustained[start:t_len] = True
-            sustained_pull = np.where(sustained, -(mz - float(max_float_m)), 0.0)
-            target_shift = np.minimum(no_foot_pull, sustained_pull)
+            sustained_pull = np.where(sustained, -(mz_eff - float(max_float_m)), 0.0)
+            target_shift = base_pull + np.minimum(no_foot_pull, sustained_pull)
 
         # Smooth negative shifts (pull-downs) to prevent abrupt vertical snaps
         if t_len > 3 and smooth_sigma > 0.0:
@@ -1619,15 +1737,15 @@ def _run_multi_person_pipeline(
     torso_pair_mask[15, [3, 6]] = 0.25
     torso_pair_mask[n_arm_1 + 15, [3, 6]] = 0.25
     om_thresh_22 = torch.full((1, 22), 0.38 * s_fps, device=device, dtype=dtype)
-    om_thresh_22[:, [18, 19, 20, 21]] = 0.62 * s_fps
+    om_thresh_22[:, [18, 19, 20, 21]] = 0.78 * s_fps
     om_thresh_22[:, [3, 6, 9]] = 0.22 * s_fps
     om_thresh_22[:, [12, 15]] = 0.16 * s_fps
     al_thresh_22 = torch.full((1, 22), 0.32 * s_fps2, device=device, dtype=dtype)
-    al_thresh_22[:, [18, 19, 20, 21]] = 0.55 * s_fps2
+    al_thresh_22[:, [18, 19, 20, 21]] = 0.72 * s_fps2
     al_thresh_22[:, [3, 6, 9]] = 0.16 * s_fps2
     al_thresh_22[:, [12, 15]] = 0.12 * s_fps2
-    jd2_thresh_22 = torch.full((1, 22), 0.040 * s_fps2, device=device, dtype=dtype)
-    jd2_thresh_22[:, [18, 19, 20, 21]] = 0.105 * s_fps2
+    jd2_thresh_22 = torch.full((1, 22), 0.045 * s_fps2, device=device, dtype=dtype)
+    jd2_thresh_22[:, [18, 19, 20, 21]] = 0.160 * s_fps2
     jd2_thresh_22[:, [12, 15]] = 0.025 * s_fps2
     cam_d2_gate = torch.ones((max(1, T - 2), 1), device=device, dtype=dtype)
     for ca, cb in cut_windows:
@@ -1674,25 +1792,20 @@ def _run_multi_person_pipeline(
             )
             sole_init_np = sole_0_a.cpu().numpy()
 
-        sole_z0 = sole_init_np[:, :, 2]
-        sole_v0 = np.linalg.norm(np.diff(sole_init_np, axis=0, prepend=sole_init_np[:1]), axis=-1)
-        c_tk_raw = sigmoid_np((0.035 - sole_z0) / 0.010) * sigmoid_np((0.014 - sole_v0) / 0.004)
-        c_tk_np = np.stack([medfilt_1d_np(c_tk_raw[:, k], kernel_size=5) for k in range(6)], axis=1).astype(np.float32)
-        c_tk_t = torch.from_numpy(c_tk_np).to(device=device, dtype=dtype)
-        c_pair_t = torch.sqrt((c_tk_t[:-1] * c_tk_t[1:]).clamp_min(1e-8))
-        min_sole_z0 = sole_z0.min(axis=1)
         c2d_a = kpts_2d_clean_all[ai]
         kw_a = kpts_w_all[ai]
         foot_vis_np_a = (kw_a[:T, 15:23].max(axis=1) > 0.25) & track_valid[ai]
-        stance_w_np = (
-            np.where(
-                foot_vis_np_a,
-                sigmoid_np((0.085 - min_sole_z0) / 0.015),
-                np.maximum(0.65, sigmoid_np((0.085 - min_sole_z0) / 0.015)),
-            ).astype(np.float32)
-            if allow_airborne
-            else np.ones((T,), dtype=np.float32)
+        c_tk_np, stance_w_np, floor_bias_a = compute_stage2_foot_contact_gates(
+            sole_init_np,
+            foot_vis_mask=foot_vis_np_a,
+            allow_airborne=allow_airborne,
+            valid_mask=track_valid[ai],
+            fps=fps,
         )
+        if floor_bias_a > 0.005:
+            print(f"[FloorGate][a{ai}] Removed initial floor hover bias={floor_bias_a*100:.2f}cm for contact gating", flush=True)
+        c_tk_t = torch.from_numpy(c_tk_np).to(device=device, dtype=dtype)
+        c_pair_t = torch.sqrt((c_tk_t[:-1] * c_tk_t[1:]).clamp_min(1e-8))
         stance_w_t = torch.from_numpy(stance_w_np).to(device=device, dtype=dtype)
         u_L_palm = 0.5 * (c2d_a[:T, 91] + c2d_a[:T, 100])
         u_R_palm = 0.5 * (c2d_a[:T, 112] + c2d_a[:T, 121])
@@ -1744,9 +1857,9 @@ def _run_multi_person_pipeline(
         obs_sole_xy = kpts_2d_t[:, SOLE_COCO, :]
         obs_sole_w = kpts_w_t[:, SOLE_COCO] * 1.1
         obs_hand_j_xy = kpts_2d_t[:, HAND_J_COCO, :]
-        obs_hand_j_w_eff = kpts_w_t[:, HAND_J_COCO] * (1.0 - 0.55 * g_inter_t[:, None] * hand_is_distal_t[None, :])
+        obs_hand_j_w_eff = kpts_w_t[:, HAND_J_COCO] * (1.0 - 0.20 * g_inter_t[:, None] * hand_is_distal_t[None, :])
         obs_tip_xy = kpts_2d_t[:, TIP_COCO, :]
-        obs_tip_w_eff = kpts_w_t[:, TIP_COCO] * (1.0 - 0.55 * g_inter_t[:, None])
+        obs_tip_w_eff = kpts_w_t[:, TIP_COCO] * (1.0 - 0.20 * g_inter_t[:, None])
 
         param_groups = [
             {"params": [go_w_6d, bp_6d], "lr": 0.022},
@@ -1817,7 +1930,7 @@ def _run_multi_person_pipeline(
             upright_gate = ((fa_L_u[:, 2] > 0.25) & (fa_R_u[:, 2] > 0.25)).float()
             loss_palm = loss_palm_par + (0.5 * g_inter_t * upright_gate * (F.relu(dot_n + 0.65) ** 2)).mean()
 
-            pca_w = 1.0 + 3.0 * g_inter_t
+            pca_w = 1.0 + 0.8 * g_inter_t
             loss_hand_pca = (pca_w * ((z_L_var**2).mean(dim=-1) + (z_R_var**2).mean(dim=-1))).mean()
             zL_d2 = z_L_var[2:] - 2.0 * z_L_var[1:-1] + z_L_var[:-2]
             zR_d2 = z_R_var[2:] - 2.0 * z_R_var[1:-1] + z_R_var[:-2]
@@ -1902,7 +2015,7 @@ def _run_multi_person_pipeline(
             j_rot_lam[:, [1, 2, 4, 5]] = 1.8
             j_rot_lam[:, [3, 6, 9]] = 2.0
             j_rot_lam[:, [12, 15]] = 2.6
-            j_rot_lam[:, [18, 19, 20, 21]] = 1.6
+            j_rot_lam[:, [18, 19, 20, 21]] = 0.85
             j_rot_lam[:, [7, 8, 10, 11]] = 1.5
             loss_rot_pop = (j_rot_lam * charbonnier_norm(alpha, eps=0.015 * s_fps2)).mean()
             loss_rot_hinge = (F.relu(torch.linalg.norm(omega, dim=-1) - om_thresh_22) ** 2).mean() + (
@@ -1910,7 +2023,9 @@ def _run_multi_person_pipeline(
             ).mean()
 
             J22_d2 = J55[2:, :22] - 2.0 * J55[1:-1, :22] + J55[:-2, :22]
-            loss_j_pop = charbonnier_norm(J22_d2, eps=0.004 * s_fps2).mean()
+            j_pos_lam = torch.ones((1, 22), device=device, dtype=dtype)
+            j_pos_lam[:, [18, 19, 20, 21]] = 0.45
+            loss_j_pop = (j_pos_lam * charbonnier_norm(J22_d2, eps=0.004 * s_fps2)).mean()
             loss_j_hinge = (F.relu(torch.linalg.norm(J22_d2, dim=-1) - jd2_thresh_22) ** 2).mean()
 
             if opt_cam:
@@ -1948,7 +2063,7 @@ def _run_multi_person_pipeline(
                 + 2.5 * loss_2d_face_abs
                 + 14.0 * loss_2d_face_rel
                 + 8.0 * loss_2d_foot
-                + 10.0 * loss_2d_hand
+                + 12.0 * loss_2d_hand
                 + 400.0 * loss_pen
                 + 120.0 * loss_contact
                 + 160.0 * loss_stance
@@ -1956,14 +2071,14 @@ def _run_multi_person_pipeline(
                 + 90.0 * loss_touch
                 + 6.0 * loss_palm
                 + 420.0 * loss_sdf
-                + 0.18 * loss_rot_pop
-                + 12.0 * loss_rot_hinge
-                + 12.0 * loss_j_pop
-                + 900.0 * loss_j_hinge
+                + 0.14 * loss_rot_pop
+                + 8.0 * loss_rot_hinge
+                + 6.0 * loss_j_pop
+                + 450.0 * loss_j_hinge
                 + 25.0 * loss_cam_tr
                 + 1.0 * loss_prior
-                + 0.018 * loss_hand_pca
-                + 0.06 * loss_hand_pca_sm
+                + 0.012 * loss_hand_pca
+                + 0.04 * loss_hand_pca_sm
                 + 2.0 * loss_ang_limit
                 + 35.0 * loss_knee_anat
                 + 65.0 * loss_neck_anat
@@ -2162,6 +2277,10 @@ def _run_multi_person_pipeline(
         dtype=dtype,
     )
     unique_ids = fitter.unique_ids
+    vert_w_u_np = build_anny_stage4_vertex_weights(
+        unique_ids, fitter.partitioning["joint_vertex_sets"], bone_labels, hand_weight=6.0, arm_weight=2.0
+    )
+    vert_w_u_t = torch.from_numpy(vert_w_u_np).to(device=device, dtype=dtype).view(1, -1, 1)
     eye_est = torch.eye(3, device=device, dtype=dtype).view(1, 1, 3, 3)
     sole_idx_t = torch.tensor(SOLE_VERTS, dtype=torch.long, device=device)
 
@@ -2231,7 +2350,7 @@ def _run_multi_person_pipeline(
             sole_anny_w = v_full_w[:, sole_idx_t, :]
             sole_anny_z = sole_anny_w[:, :, 2]
 
-            loss_v = ((v_hat_u - vt_unique) ** 2).mean()
+            loss_v = (vert_w_u_t * ((v_hat_u - vt_unique) ** 2)).mean()
             loss_a_pen = (F.relu(-sole_anny_z) ** 2).mean()
             loss_a_contact = (c_tk_t * (sole_anny_z**2)).mean()
             loss_a_stance = (stance_w_t * (softmin_t(sole_anny_z, tau=0.005) ** 2)).mean()
@@ -2240,28 +2359,28 @@ def _run_multi_person_pipeline(
             om_a = roma.rotmat_to_rotvec(R_rel_a)
             al_a = om_a[1:] - om_a[:-1]
             loss_a_rot = charb_t(al_a, eps=0.015 * s_fps2).mean()
-            loss_a_rot_hinge = (F.relu(torch.linalg.norm(om_a, dim=-1) - 0.50 * s_fps) ** 2).mean() + (
-                F.relu(torch.linalg.norm(al_a, dim=-1) - 0.42 * s_fps2) ** 2
+            loss_a_rot_hinge = (F.relu(torch.linalg.norm(om_a, dim=-1) - 0.65 * s_fps) ** 2).mean() + (
+                F.relu(torch.linalg.norm(al_a, dim=-1) - 0.58 * s_fps2) ** 2
             ).mean()
             v_d2 = v_hat_u[2:] - 2.0 * v_hat_u[1:-1] + v_hat_u[:-2]
-            loss_a_surf = charb_t(v_d2, eps=0.004 * s_fps2).mean()
-            loss_a_surf_hinge = (F.relu(torch.linalg.norm(v_d2, dim=-1) - 0.075 * s_fps2) ** 2).mean()
+            loss_a_surf = charb_t(v_d2, eps=0.006 * s_fps2).mean()
+            loss_a_surf_hinge = (F.relu(torch.linalg.norm(v_d2, dim=-1) - 0.140 * s_fps2) ** 2).mean()
             rt_d2 = root_t_var[2:] - 2.0 * root_t_var[1:-1] + root_t_var[:-2]
-            loss_a_rt = charb_t(rt_d2, eps=0.003 * s_fps2).mean()
+            loss_a_rt = charb_t(rt_d2, eps=0.004 * s_fps2).mean()
             loss_null_reg = (aux_mask_t[None, :, None, None] * ((R_est - eye_est) ** 2)).mean()
 
             loss = (
-                1.0 * loss_v
-                + 250.0 * loss_a_pen
-                + 80.0 * loss_a_contact
-                + 100.0 * loss_a_stance
-                + 90.0 * loss_a_skate
-                + 0.012 * loss_a_rot
-                + 0.8 * loss_a_rot_hinge
-                + 0.30 * loss_a_surf
-                + 30.0 * loss_a_surf_hinge
-                + 0.25 * loss_a_rt
-                + 1e-5 * loss_null_reg
+                STAGE4_LOSS_WEIGHTS["v"] * loss_v
+                + STAGE4_LOSS_WEIGHTS["pen"] * loss_a_pen
+                + STAGE4_LOSS_WEIGHTS["contact"] * loss_a_contact
+                + STAGE4_LOSS_WEIGHTS["stance"] * loss_a_stance
+                + STAGE4_LOSS_WEIGHTS["skate"] * loss_a_skate
+                + STAGE4_LOSS_WEIGHTS["rot"] * loss_a_rot
+                + STAGE4_LOSS_WEIGHTS["rot_hinge"] * loss_a_rot_hinge
+                + STAGE4_LOSS_WEIGHTS["surf"] * loss_a_surf
+                + STAGE4_LOSS_WEIGHTS["surf_hinge"] * loss_a_surf_hinge
+                + STAGE4_LOSS_WEIGHTS["rt"] * loss_a_rt
+                + STAGE4_LOSS_WEIGHTS["null_reg"] * loss_null_reg
             )
             loss.backward()
             anny_opt.step()
@@ -2324,7 +2443,8 @@ def _run_multi_person_pipeline(
         track_valid,
         foot_vis_mask=actors_foot_vis,
         allow_airborne=allow_airborne,
-        max_float_m=0.08,
+        max_float_m=0.025,
+        baseline_float_m=0.008,
     )
     if np.abs(anchor_dz).max() > 1e-4:
         actors_verts[..., 2] += anchor_dz[:, :, None]
@@ -2831,19 +2951,17 @@ def main() -> None:
     t_cw_base_t = torch.from_numpy(t_cw_sm_np).to(device=device, dtype=dtype)
 
     # Soft foot contact probabilities (§4.1)
-    sole_z0 = sole_init_np[:, :, 2]
-    sole_v0 = np.linalg.norm(np.diff(sole_init_np, axis=0, prepend=sole_init_np[:1]), axis=-1)
-    c_tk_raw = sigmoid_np((0.035 - sole_z0) / 0.010) * sigmoid_np((0.014 - sole_v0) / 0.004)
-    c_tk_np = np.stack([medfilt_1d_np(c_tk_raw[:, k], kernel_size=5) for k in range(6)], axis=1).astype(np.float32)
+    foot_vis_np = kpts_w[:T, 15:23].max(axis=1) > 0.25
+    c_tk_np, stance_w_np, floor_bias_s = compute_stage2_foot_contact_gates(
+        sole_init_np,
+        foot_vis_mask=foot_vis_np,
+        allow_airborne=allow_airborne,
+        fps=fps,
+    )
+    if floor_bias_s > 0.005:
+        print(f"[FloorGate] Removed initial floor hover bias={floor_bias_s*100:.2f}cm for contact gating", flush=True)
     c_tk_t = torch.from_numpy(c_tk_np).to(device=device, dtype=dtype)
     c_pair_t = torch.sqrt((c_tk_t[:-1] * c_tk_t[1:]).clamp_min(1e-8))
-
-    min_sole_z0 = sole_z0.min(axis=1)
-    stance_w_np = (
-        sigmoid_np((0.085 - min_sole_z0) / 0.015).astype(np.float32)
-        if allow_airborne
-        else np.ones((T,), dtype=np.float32)
-    )
     stance_w_t = torch.from_numpy(stance_w_np).to(device=device, dtype=dtype)
 
     # Scale-invariant 2D hand interaction gate (§4.2)
@@ -2919,9 +3037,9 @@ def main() -> None:
 
     obs_hand_j_xy = kpts_2d_t[:, HAND_J_COCO, :]
     hand_is_distal_t = torch.tensor(HAND_J_IS_DISTAL_LIST, device=device, dtype=dtype)
-    obs_hand_j_w_eff = kpts_w_t[:, HAND_J_COCO] * (1.0 - 0.55 * g_inter_t[:, None] * hand_is_distal_t[None, :])
+    obs_hand_j_w_eff = kpts_w_t[:, HAND_J_COCO] * (1.0 - 0.20 * g_inter_t[:, None] * hand_is_distal_t[None, :])
     obs_tip_xy = kpts_2d_t[:, TIP_COCO, :]
-    obs_tip_w_eff = kpts_w_t[:, TIP_COCO] * (1.0 - 0.55 * g_inter_t[:, None])
+    obs_tip_w_eff = kpts_w_t[:, TIP_COCO] * (1.0 - 0.20 * g_inter_t[:, None])
 
     # Full-body + forearm/elbow anti-penetration SDF colliders (zero blind spots on waist/hips/thighs/forearms)
     B_L_IDX = [18, 20, 25, 28, 34, 31, 26, 29, 35, 32, 37, 38]
@@ -2986,15 +3104,15 @@ def main() -> None:
 
     # Joint-split anti-teleport wall: tight on torso/legs/neck/head (kills depth flips & head whip), generous on elbows/wrists
     om_thresh_22 = torch.full((1, 22), 0.38 * s_fps, device=device, dtype=dtype)
-    om_thresh_22[:, [18, 19, 20, 21]] = 0.62 * s_fps
+    om_thresh_22[:, [18, 19, 20, 21]] = 0.78 * s_fps
     om_thresh_22[:, [3, 6, 9]] = 0.22 * s_fps
     om_thresh_22[:, [12, 15]] = 0.16 * s_fps
     al_thresh_22 = torch.full((1, 22), 0.32 * s_fps2, device=device, dtype=dtype)
-    al_thresh_22[:, [18, 19, 20, 21]] = 0.55 * s_fps2
+    al_thresh_22[:, [18, 19, 20, 21]] = 0.72 * s_fps2
     al_thresh_22[:, [3, 6, 9]] = 0.16 * s_fps2
     al_thresh_22[:, [12, 15]] = 0.12 * s_fps2
-    jd2_thresh_22 = torch.full((1, 22), 0.040 * s_fps2, device=device, dtype=dtype)
-    jd2_thresh_22[:, [18, 19, 20, 21]] = 0.105 * s_fps2
+    jd2_thresh_22 = torch.full((1, 22), 0.045 * s_fps2, device=device, dtype=dtype)
+    jd2_thresh_22[:, [18, 19, 20, 21]] = 0.160 * s_fps2
     jd2_thresh_22[:, [12, 15]] = 0.025 * s_fps2
 
     img_scale = float(H_vid)
@@ -3088,7 +3206,7 @@ def main() -> None:
         upright_gate = ((fa_L_u[:, 2] > 0.25) & (fa_R_u[:, 2] > 0.25)).float()
         loss_palm = loss_palm_par + (0.5 * g_inter_t * upright_gate * (F.relu(dot_n + 0.65) ** 2)).mean()
 
-        pca_w = 1.0 + 3.0 * g_inter_t
+        pca_w = 1.0 + 0.8 * g_inter_t
         loss_hand_pca = (pca_w * ((z_L_var**2).mean(dim=-1) + (z_R_var**2).mean(dim=-1))).mean()
         zL_d2 = z_L_var[2:] - 2.0 * z_L_var[1:-1] + z_L_var[:-2]
         zR_d2 = z_R_var[2:] - 2.0 * z_R_var[1:-1] + z_R_var[:-2]
@@ -3195,7 +3313,7 @@ def main() -> None:
         j_rot_lam[:, [1, 2, 4, 5]] = 1.8
         j_rot_lam[:, [3, 6, 9]] = 2.0
         j_rot_lam[:, [12, 15]] = 2.6
-        j_rot_lam[:, [18, 19, 20, 21]] = 1.6
+        j_rot_lam[:, [18, 19, 20, 21]] = 0.85
         j_rot_lam[:, [7, 8, 10, 11]] = 1.5
         loss_rot_pop = (j_rot_lam * charbonnier_norm(alpha, eps=0.015 * s_fps2)).mean()
         loss_rot_hinge = (F.relu(torch.linalg.norm(omega, dim=-1) - om_thresh_22) ** 2).mean() + (
@@ -3203,7 +3321,9 @@ def main() -> None:
         ).mean()
 
         J22_d2 = J55[2:, :22] - 2.0 * J55[1:-1, :22] + J55[:-2, :22]
-        loss_j_pop = charbonnier_norm(J22_d2, eps=0.004 * s_fps2).mean()
+        j_pos_lam = torch.ones((1, 22), device=device, dtype=dtype)
+        j_pos_lam[:, [18, 19, 20, 21]] = 0.45
+        loss_j_pop = (j_pos_lam * charbonnier_norm(J22_d2, eps=0.004 * s_fps2)).mean()
         loss_j_hinge = (F.relu(torch.linalg.norm(J22_d2, dim=-1) - jd2_thresh_22) ** 2).mean()
 
         if static_cam:
@@ -3246,7 +3366,7 @@ def main() -> None:
             + 2.5 * loss_2d_face_abs
             + 14.0 * loss_2d_face_rel
             + 8.0 * loss_2d_foot
-            + 10.0 * loss_2d_hand
+            + 12.0 * loss_2d_hand
             + 400.0 * loss_pen
             + 120.0 * loss_contact
             + 160.0 * loss_stance
@@ -3254,14 +3374,14 @@ def main() -> None:
             + 90.0 * loss_touch
             + 6.0 * loss_palm
             + 420.0 * loss_sdf
-            + 0.18 * loss_rot_pop
-            + 12.0 * loss_rot_hinge
-            + 12.0 * loss_j_pop
-            + 900.0 * loss_j_hinge
+            + 0.14 * loss_rot_pop
+            + 8.0 * loss_rot_hinge
+            + 6.0 * loss_j_pop
+            + 450.0 * loss_j_hinge
             + 25.0 * loss_cam_tr
             + 1.0 * loss_prior
-            + 0.018 * loss_hand_pca
-            + 0.06 * loss_hand_pca_sm
+            + 0.012 * loss_hand_pca
+            + 0.04 * loss_hand_pca_sm
             + 2.0 * loss_ang_limit
             + 35.0 * loss_knee_anat
             + 65.0 * loss_neck_anat
@@ -3487,6 +3607,10 @@ def main() -> None:
 
     vt_all_anny = torch.from_numpy(w_to_anny_np(verts_w_scaled)).to(device=device, dtype=dtype)
     unique_ids = fitter.unique_ids
+    vert_w_u_np = build_anny_stage4_vertex_weights(
+        unique_ids, fitter.partitioning["joint_vertex_sets"], bone_labels, hand_weight=6.0, arm_weight=2.0
+    )
+    vert_w_u_t = torch.from_numpy(vert_w_u_np).to(device=device, dtype=dtype).view(1, -1, 1)
     vt_unique = vt_all_anny[:, unique_ids, :]
     pheno_render_batch = {k: torch.full((T,), v, device=device, dtype=dtype) for k, v in render_pheno.items()}
     pose_base = torch.eye(4, device=device, dtype=dtype).view(1, 1, 4, 4).expand(T, poses_init.shape[1], 4, 4).clone()
@@ -3605,7 +3729,7 @@ def main() -> None:
         sole_anny_w = v_full_w[:, sole_idx_t, :]
         sole_anny_z = sole_anny_w[:, :, 2]
 
-        loss_v = ((v_hat_u - vt_unique) ** 2).mean()
+        loss_v = (vert_w_u_t * ((v_hat_u - vt_unique) ** 2)).mean()
         loss_a_pen = (F.relu(-sole_anny_z) ** 2).mean()
         loss_a_contact = (c_tk_t * (sole_anny_z**2)).mean()
         loss_a_stance = (stance_w_t * (softmin_t(sole_anny_z, tau=0.005) ** 2)).mean()
@@ -3615,16 +3739,16 @@ def main() -> None:
         om_a = roma.rotmat_to_rotvec(R_rel_a)
         al_a = om_a[1:] - om_a[:-1]
         loss_a_rot = charb_t(al_a, eps=0.015 * s_fps2).mean()
-        loss_a_rot_hinge = (F.relu(torch.linalg.norm(om_a, dim=-1) - 0.50 * s_fps) ** 2).mean() + (
-            F.relu(torch.linalg.norm(al_a, dim=-1) - 0.42 * s_fps2) ** 2
+        loss_a_rot_hinge = (F.relu(torch.linalg.norm(om_a, dim=-1) - 0.65 * s_fps) ** 2).mean() + (
+            F.relu(torch.linalg.norm(al_a, dim=-1) - 0.58 * s_fps2) ** 2
         ).mean()
 
         v_d2 = v_hat_u[2:] - 2.0 * v_hat_u[1:-1] + v_hat_u[:-2]
-        loss_a_surf = charb_t(v_d2, eps=0.004 * s_fps2).mean()
-        loss_a_surf_hinge = (F.relu(torch.linalg.norm(v_d2, dim=-1) - 0.075 * s_fps2) ** 2).mean()
+        loss_a_surf = charb_t(v_d2, eps=0.006 * s_fps2).mean()
+        loss_a_surf_hinge = (F.relu(torch.linalg.norm(v_d2, dim=-1) - 0.140 * s_fps2) ** 2).mean()
 
         rt_d2 = root_t_var[2:] - 2.0 * root_t_var[1:-1] + root_t_var[:-2]
-        loss_a_rt = charb_t(rt_d2, eps=0.003 * s_fps2).mean()
+        loss_a_rt = charb_t(rt_d2, eps=0.004 * s_fps2).mean()
         loss_null_reg = (aux_mask_t[None, :, None, None] * ((R_est - eye_est) ** 2)).mean()
 
         if use_s4_sdf and "bone_poses" in out:
@@ -3714,21 +3838,21 @@ def main() -> None:
             loss_a_neck_sm = torch.zeros((), device=device, dtype=dtype)
 
         loss = (
-            1.0 * loss_v
-            + 250.0 * loss_a_pen
-            + 80.0 * loss_a_contact
-            + 100.0 * loss_a_stance
-            + 90.0 * loss_a_skate
+            STAGE4_LOSS_WEIGHTS["v"] * loss_v
+            + STAGE4_LOSS_WEIGHTS["pen"] * loss_a_pen
+            + STAGE4_LOSS_WEIGHTS["contact"] * loss_a_contact
+            + STAGE4_LOSS_WEIGHTS["stance"] * loss_a_stance
+            + STAGE4_LOSS_WEIGHTS["skate"] * loss_a_skate
             + 2.4 * loss_a_sdf
             + 6.0 * loss_a_head_clear
             + 0.12 * loss_a_neck_rom
             + 0.6 * loss_a_neck_sm
-            + 0.012 * loss_a_rot
-            + 0.8 * loss_a_rot_hinge
-            + 0.30 * loss_a_surf
-            + 30.0 * loss_a_surf_hinge
-            + 0.25 * loss_a_rt
-            + 1e-5 * loss_null_reg
+            + STAGE4_LOSS_WEIGHTS["rot"] * loss_a_rot
+            + STAGE4_LOSS_WEIGHTS["rot_hinge"] * loss_a_rot_hinge
+            + STAGE4_LOSS_WEIGHTS["surf"] * loss_a_surf
+            + STAGE4_LOSS_WEIGHTS["surf_hinge"] * loss_a_surf_hinge
+            + STAGE4_LOSS_WEIGHTS["rt"] * loss_a_rt
+            + STAGE4_LOSS_WEIGHTS["null_reg"] * loss_null_reg
         )
         loss.backward()
         anny_opt.step()
