@@ -20,8 +20,8 @@
 <table>
   <tr>
     <td align="center" width="46%">
-      <img src="assets/pro_mannequin_cobalt_tight3q_preview.gif" width="230" alt="免費 Colab 商業級近景 3/4 鈷藍白模"><br>
-      <sub><b>1. 免費在 Colab 自製近景 3/4 鈷藍白模</b><br>無臉蛋頭 · 鈷藍霧面 · 平滑跟拍不偏左<br><a href="assets/pro_mannequin_cobalt_tight3q.mp4">▶ 直接下載 10 秒近景藍模原片 MP4（720×1280，30fps）</a></sub>
+      <img src="assets/pro_mannequin_duo_idol_slim_preview.gif" width="230" alt="免費 Colab 商業級雙人藍紅白模（idol_slim）"><br>
+      <sub><b>1. 免費在 Colab 自製 3D 白模（支援單人／多人）</b><br>無臉蛋頭 · 人偶關節 · 雙人貼地零穿模<br><a href="assets/pro_mannequin_duo_idol_slim.mp4">▶ 直接下載 9.3 秒雙人白模原片 MP4（720×1280，30fps）</a></sub>
     </td>
     <td align="center" width="54%">
       <img src="assets/ep11_dual_world.gif" width="360" alt="3D 白模丟進 AI 影片生成"><br>
