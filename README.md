@@ -97,6 +97,8 @@ python3 -m chain.cli mcp-config
 ```
 
 - **Experimental single-person World-space path (`smpl_3d/gemx/`, NVlabs GEM-X + SOMA-X)**: true 3D motion rendered with a native Blender 3/4 camera on a neutral matte-gray mesh (demo above: single clip, single seed, visual check only = *conditional GO*). Multi-person stays on the ANNY v4 path. Upstream weights (GEM-X / SAM 3D Body / DINOv3, NVIDIA Open Model License + SAM License + DINOv3 License) are downloaded by the user at runtime and never bundled; the default GEM-X detector `yolox_humanart.onnx` is **not** used (Human-Art is non-commercial) — use Megvii `yolox_x` COCO instead. Commercial status is **not cleared**: see [`docs/GEMX_LICENSE_AUDIT.md`](docs/GEMX_LICENSE_AUDIT.md) and [`.audit/backbone-licenses.tsv`](.audit/backbone-licenses.tsv).
+  - **Run (T4 ≈ 2.5–5 min per 12–15 s clip)**: `python smpl_3d/gemx/gemx_single_runner.py --video clip.mp4 --gemx-root GEM-X --detector-onnx yolox_x_coco.onnx --out geom.npz` (FP16 kp2d + Pose with automatic FP32 fallback, GEM-X clock locked at 30 Hz; background-camera failure falls back to static camera and sets `qa_flags`) → `python smpl_3d/gemx/gemx_to_blender_npz.py --geom geom.npz --out blender.npz` (defaults: yaw **+35°** within [-45,+45], focal **50 mm**, resampled to **24 fps** on the 17k+5 grid) → `smpl_3d/gemx/blender_studio_gemx_single.py` (neutral matte-gray, 3/4 camera).
+  - **Known limits**: fast full-body spins (up to ~73° spine-lean outliers) and moving-camera clips miss the QA gate (mean d2 ≈ 13 mm vs ≤ 11.5); a clean mid-motion clip passes. Multi-person: use ANNY v4.
 - **Agent Skills (`skills/`)**: [`motionlock-colab-whitebox`](skills/motionlock-colab-whitebox/SKILL.md) · [`director-prompt-core`](skills/director-prompt-core/SKILL.md) (incl. [5-block restyle template](skills/director-prompt-core/references/whitemodel-restyle-template.md)) · [`motionlock-chain`](skills/motionlock-chain/SKILL.md) (`>20s` tail-frame chaining) · [`acestep-colab-bgm`](skills/acestep-colab-bgm/SKILL.md) (free Colab AI BGM).
 - **Batch Colab CLI**: [`smpl_3d/scripts/run_colab_v4.sh`](smpl_3d/scripts/run_colab_v4.sh) (supports `CAM_MODE`, `STUDIO_CAM_FOLLOW`, `MANNEQUIN_COLOR` incl. comma-separated multi-color e.g. `cobalt,crimson`, `FACELESS_EGG_HEAD`, `FLOOR_MODE`, `BODYKUN_JOINTS`, `MAX_PERSONS` default `1` / `2..4` for shared-world multi-person with auto contrasting colors `cobalt → crimson → emerald → amber`, `MIN_TRACK_RATIO`) · QA CLI: `python3 -m chain.cli compare` & `cuts`.
 - **Full Technical Specs & Extra Scripts**: [`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md) · [`docs/WHITEBOX_V4_MATH.md`](docs/WHITEBOX_V4_MATH.md) · [`PROMPTS.md`](PROMPTS.md).
@@ -104,7 +106,7 @@ python3 -m chain.cli mcp-config
 ### Run Tests
 ```bash
 pip install pytest
-python3 -m pytest -v chain/ smpl_3d/test_motionlock_v03.py smpl_3d/test_anny_backend.py smpl_3d/test_whitebox_v4.py smpl_3d/test_blender_studio_anny.py smpl_3d/test_multi_person.py smpl_3d/gemx/test_gemx_license_guard.py tools/test_showcase_kit.py
+python3 -m pytest -v chain/ smpl_3d/test_motionlock_v03.py smpl_3d/test_anny_backend.py smpl_3d/test_whitebox_v4.py smpl_3d/test_blender_studio_anny.py smpl_3d/test_multi_person.py smpl_3d/gemx/test_gemx_license_guard.py smpl_3d/gemx/test_gemx_defaults.py tools/test_showcase_kit.py
 ```
 
 </details>

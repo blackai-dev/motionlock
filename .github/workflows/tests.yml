@@ -25,13 +25,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg
           python3 -m pip install --upgrade pip
-          python3 -m pip install pytest numpy pillow
+          python3 -m pip install pytest numpy pillow scipy
 
       - name: Run full MotionLock v0.4 chain test suite (including failure/timeout/partial-file paths)
         run: python3 -m pytest -v chain/
 
       - name: Run MotionLock 3D SMPL / ANNY v4 math & license guard tests
-        run: python3 -m pytest -v smpl_3d/test_motionlock_v03.py smpl_3d/test_anny_backend.py smpl_3d/test_whitebox_v4.py smpl_3d/test_blender_studio_anny.py smpl_3d/test_multi_person.py smpl_3d/gemx/test_gemx_license_guard.py
+        run: python3 -m pytest -v smpl_3d/test_motionlock_v03.py smpl_3d/test_anny_backend.py smpl_3d/test_whitebox_v4.py smpl_3d/test_blender_studio_anny.py smpl_3d/test_multi_person.py smpl_3d/gemx/test_gemx_license_guard.py smpl_3d/gemx/test_gemx_defaults.py
 
       - name: Run MotionLock v0.5 commercial showcase toolkit tests
         run: python3 -m pytest -v tools/test_showcase_kit.py

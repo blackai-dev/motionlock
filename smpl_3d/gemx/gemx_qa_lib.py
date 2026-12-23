@@ -49,3 +49,38 @@ def qa_metrics(V, J, Ji, K, hand_mask, width=1080, height=1920):
         'float_gt_3cm_frames': int((mz > 0.03).sum()), 'pen_lt_m05cm_frames': int((mz < -0.005).sum()),
         'both_knees_offscreen_frames': int(both.sum()),
     }
+
+
+GATE = {  # 30 fps gate, >=2 clips (A2A msg 14). mm unless noted.
+    'body_v_d2': {'mean': 11.5, 'p95': 35.0, 'p99': 55.0, 'max': 110.0},
+    'r_ank_d2': {'mean': 12.0, 'p95': 35.0, 'p99': 55.0, 'max': 95.0},
+    'nan': 0, 'spine_lean_abs_mean_deg': 3.5,
+}
+
+
+def _stats(x):
+    x = np.asarray(x).ravel()
+    return {'mean': float(x.mean()), 'p95': float(np.percentile(x, 95)), 'p99': float(np.percentile(x, 99)),
+            'max': float(x.max())}
+
+
+def gate_metrics(V, J, Ji, K, hand_mask, width=1080, height=1920):
+    """Mean/p95/p99/max of body-vertex d2 (fingers excluded) and right-ankle d2 + NaN + spine lean, with pass flags."""
+    q = qa_metrics(V, J, Ji, K, hand_mask, width, height)
+    Vc = V.copy(); Jc = J.copy()
+    off = np.percentile(Vc[:, :, 1].min(1), 10.0)
+    Vc[:, :, 1] -= off; Jc[:, :, 1] -= off
+    body = np.linalg.norm(np.diff(Vc, n=2, axis=0), axis=-1)[:, ~hand_mask] * 1000
+    out = {'body_v_d2': _stats(body), 'r_ank_d2': _stats(np.linalg.norm(np.diff(Jc[:, RA], n=2, axis=0), axis=-1) * 1000),
+           'l_ank_d2': _stats(np.linalg.norm(np.diff(Jc[:, LA], n=2, axis=0), axis=-1) * 1000),
+           'nan': int((~np.isfinite(V)).sum() + (~np.isfinite(J)).sum()),
+           'spine_lean_abs_mean_deg': q['spine_lean_abs_mean_deg'], 'qa': q}
+    ok = {}
+    for k in ('body_v_d2', 'r_ank_d2'):
+        for s, lim in GATE[k].items():
+            ok[f'{k}.{s}'] = out[k][s] <= lim
+    ok['nan'] = out['nan'] == 0
+    ok['spine_lean'] = out['spine_lean_abs_mean_deg'] <= GATE['spine_lean_abs_mean_deg']
+    out['pass'] = ok
+    out['gate_pass'] = all(ok.values())
+    return out
