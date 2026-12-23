@@ -20,8 +20,8 @@
 <table>
   <tr>
     <td align="center" width="46%">
-      <img src="assets/pro_mannequin_duo_idol_slim_preview.gif" width="230" alt="免費 Colab 商業級雙人藍紅白模（idol_slim）"><br>
-      <sub><b>1. 免費在 Colab 自製 3D 白模（支援單人／多人）</b><br>無臉蛋頭 · 人偶關節 · 雙人貼地零穿模<br><a href="assets/pro_mannequin_duo_idol_slim.mp4">▶ 直接下載 9.3 秒雙人白模原片 MP4（720×1280，30fps）</a></sub>
+      <img src="assets/gemx_3q_faced_gray_preview.gif" width="230" alt="GEM-X SOMA 單人中性霧面灰白模，Blender 原生 3/4 相機"><br>
+      <sub><b>1. 【實驗預覽・單人・GEM-X】免費自製 3D 白模</b><br>中性霧面灰 · 原生 3/4 運鏡 · 真 3D（GEM-X / SOMA，單人）<br>8.7 秒，736×1280 @ 24fps · 多人與穩定預設走 ANNY v4（可用 <code>MANNEQUIN_COLOR</code> 指定鈷藍）</sub>
     </td>
     <td align="center" width="54%">
       <img src="assets/ep11_dual_world.gif" width="360" alt="3D 白模丟進 AI 影片生成"><br>
@@ -39,7 +39,7 @@
 - **免費 Google Colab 就能跑**：不必花錢買現成白模包、不用買顯卡，任何舞蹈／動作參考片都能轉成你自己的 3D 白模。
 - **專為 AI 影片二創設計（Flow / HappyWan / Seedance）**：
   - **無臉平滑蛋頭**：避免 AI 偷抄原片長相或髮型。
-  - **鈷藍霧面＋無縫灰背景**：主體邊界乾淨，AI 不會亂抄地板格線。
+  - **中性霧面灰＋無縫灰背景**（仍可用 `MANNEQUIN_COLOR` 指定鈷藍／緋紅）：主體邊界乾淨，AI 不會亂抄地板格線。
   - **平滑跟拍不走偏**：舞者橫向走位一樣全程鎖在正中間（可選 **3/4 半身** 或 **全身棚拍**）。
 - **直接看實測成片與花費對比**：同一支 15 秒白模丟 **Google Flow vs. HappyWan** 的成片效果、像不像本人與實際美金成本，直接看 [**@vincentjuan0507 X 實測貼文**](https://x.com/vincentjuan0507/status/2131199792034332893)。
 
@@ -57,7 +57,7 @@
 1. 點上方 **Open In Colab** → 選單切到 **執行階段 → 變更執行階段類型 → T4 GPU** *（免費版可跑；L4 / A100 更快）*。
 2. 按 **Step 1**（啟動 GPU）與 **Step 2**（直接從電腦上傳 `.mp4` 與免費註冊下載的 `SMPLX_NEUTRAL.npz`：[smpl-x.is.tue.mpg.de](https://smpl-x.is.tue.mpg.de/)）。
 3. 按 **Step 3**，下拉選 **1 個風格**：
-   - **Reels / Dance Face-Swap** *（3/4 半身、鈷藍無臉蛋頭、平滑跟拍 — 丟 Flow／HappyWan 最推薦）*
+   - **Reels / Dance Face-Swap** *（3/4 半身、霧面色塊無臉蛋頭、平滑跟拍 — 丟 Flow／HappyWan 最推薦）*
    - **Full-Body Studio** *（全身含地面接觸影、平滑跟拍）*
    - **Match Original Camera** *（1:1 還原原片構圖）*
    - **Classic Clay + Floor Grid** *（經典泥灰＋地板格線）*
@@ -103,7 +103,7 @@ python3 -m chain.cli mcp-config
 ### 執行測試
 ```bash
 pip install pytest
-python3 -m pytest -v chain/ smpl_3d/test_motionlock_v03.py smpl_3d/test_anny_backend.py smpl_3d/test_whitebox_v4.py smpl_3d/test_blender_studio_anny.py smpl_3d/test_multi_person.py tools/test_showcase_kit.py
+python3 -m pytest -v chain/ smpl_3d/test_motionlock_v03.py smpl_3d/test_anny_backend.py smpl_3d/test_whitebox_v4.py smpl_3d/test_blender_studio_anny.py smpl_3d/test_multi_person.py smpl_3d/gemx/test_gemx_license_guard.py tools/test_showcase_kit.py
 ```
 
 </details>

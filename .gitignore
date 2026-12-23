@@ -32,3 +32,7 @@ smplx.part.*
 *smplx*.part.*
 *mano*.part.*
 *.part.[a-z][a-z]
+
+# Local audit scratch (venv, onnx, zips, videos) stays out of git; only the license table is tracked
+.audit/*
+!.audit/backbone-licenses.tsv
