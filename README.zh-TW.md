@@ -59,14 +59,16 @@
 1. 點上方 **Open In Colab** → 選單切到 **執行階段 → 變更執行階段類型 → T4 GPU** *（免費版可跑；L4 / A100 更快）*。
 2. 按 **Step 1**（啟動 GPU）與 **Step 2**（直接從電腦上傳 `.mp4` 與免費註冊下載的 `SMPLX_NEUTRAL.npz`：[smpl-x.is.tue.mpg.de](https://smpl-x.is.tue.mpg.de/)）。
 3. 按 **Step 3**，下拉選 **1 個風格**：
-   - **Reels / Dance Face-Swap** *（3/4 半身、霧面色塊無臉蛋頭、平滑跟拍 — 丟 Flow／HappyWan 最推薦）*
+   - **MiniMax H3 / Seedance 2.5（3/4 中性霧灰 · 24fps + 17k+5）** *（預設 — 單人與多人皆輸出中性霧灰避免色偏，原生 `736×1280`、`24 fps` 並自動對齊 H3 的 `17k+5` 幀數網格）*
+   - **MiniMax H3 / Seedance 2.5（全身中性霧灰 · 24fps + 17k+5）** *（同 H3 24 fps 霧灰規格，改全身構圖）*
+   - **Reels / Dance Face-Swap** *（3/4 半身、30 fps 霧面鈷藍無臉蛋頭、平滑跟拍 — 丟 Flow／HappyWan 最推薦）*
    - **Full-Body Studio** *（全身含地面接觸影、平滑跟拍）*
    - **Match Original Camera** *（1:1 還原原片構圖）*
    - **Classic Clay + Floor Grid** *（經典泥灰＋地板格線）*
 
-跑完直接顯示 6 幀預覽、**自動下載白模 MP4**，並印出可直接複製貼進 Google Flow／HappyWan／Seedance 的提示詞。
+跑完直接顯示 6 幀預覽、**自動下載白模 MP4**，並依所選風格自動印出對應的 **MiniMax H3（`<Video 1>` 結構化格式）** 或 **Google Flow／HappyWan／Seedance** 提示詞。
 
-> **換風格不用重等**：同一支影片想同時出「3/4 半身」跟「全身」，改選單再按 Play 就會直接複用已抽好的 3D 檔重拍。
+> **換風格不用重等**：同一支影片想同時出「MiniMax H3 24fps 灰模」跟「Flow 30fps 藍模」，改選單再按 Play 就會直接複用已抽好的 3D 檔做重採樣與重拍。
 
 ---
 
@@ -80,10 +82,10 @@ flowchart LR
     (免費 Colab GPU · 只跑一次)"]
     B --> C["可重複用 3D 檔 (.npz)"]
     C --> D["Stage 2：攝影棚出片
-    (隨時換風格與鏡位)"]
+    (24fps H3 灰模 / 30fps Flow)"]
     D --> E["專業白模 (.mp4)"]
-    E --> F["Stage 3：Google Flow /
-    HappyWan / Seedance
+    E --> F["Stage 3：MiniMax H3 /
+    Google Flow / HappyWan / Seedance
     (+ 角色圖與場景圖)"]
 ```
 

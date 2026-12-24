@@ -59,14 +59,16 @@
 1. Click **Open In Colab** → switch **Runtime → Change runtime type → T4 GPU** *(free tier works; L4 / A100 is faster)*.
 2. Click **Play** on **Step 1** (boot GPU) and **Step 2** (upload your `.mp4` clip + free `SMPLX_NEUTRAL.npz` from [smpl-x.is.tue.mpg.de](https://smpl-x.is.tue.mpg.de/)).
 3. Click **Play** on **Step 3** and choose **1 Style Preset**:
-   - **Reels / Dance Face-Swap** *(3/4 portrait, matte color body, faceless egg-head, smooth follow — best for Flow / HappyWan)*
+   - **MiniMax H3 / Seedance 2.5 (3/4 Neutral Gray · 24fps + 17k+5)** *(default — neutral matte-gray body for single or multi-person, native `736×1280` @ `24 fps` snapped to H3's `17k+5` frame grid)*
+   - **MiniMax H3 / Seedance 2.5 (Full-Body Neutral Gray · 24fps + 17k+5)** *(same H3 24 fps neutral-gray recipe in full-body framing)*
+   - **Reels / Dance Face-Swap** *(3/4 portrait, 30 fps matte cobalt body, faceless egg-head, smooth follow — best for Flow / HappyWan)*
    - **Full-Body Studio** *(full body + floor contact shadows, smooth follow)*
    - **Match Original Camera** *(1:1 original framing)*
    - **Classic Clay + Floor Grid**
 
-Colab shows a 6-frame preview, **auto-downloads your white-model MP4**, and prints a **ready-to-paste prompt** for Google Flow / HappyWan / Seedance.
+Colab shows a 6-frame preview, **auto-downloads your white-model MP4**, and prints a **ready-to-paste prompt** tailored to either **MiniMax H3** (`<Video 1>` structured format) or **Google Flow / HappyWan / Seedance**.
 
-> **Change style without waiting**: Want both 3/4 and Full-Body from the same video? Just pick another preset and click Play — 3D motion is cached so it skips straight to rendering.
+> **Change style without waiting**: Want both MiniMax H3 24 fps neutral-gray and Flow 30 fps cobalt from the same video? Just pick another preset and click Play — Stage 1 3D motion is cached so it skips straight to resampling and rendering.
 
 ---
 
@@ -80,10 +82,10 @@ flowchart LR
     (Free Colab GPU · Run Once)"]
     B --> C["Reusable 3D File (.npz)"]
     C --> D["Stage 2: Studio Render
-    (Pick Style & Camera Anytime)"]
+    (24fps H3 Gray or 30fps Flow)"]
     D --> E["Pro White-Model (.mp4)"]
-    E --> F["Stage 3: Google Flow /
-    HappyWan / Seedance
+    E --> F["Stage 3: MiniMax H3 /
+    Google Flow / HappyWan / Seedance
     (+ Character & Scene Photo)"]
 ```
 

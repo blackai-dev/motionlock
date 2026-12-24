@@ -315,6 +315,44 @@ def test_colab_notebook_valid_nbformat_ast_and_early_npz_persist():
     assert "FACELESS_EGG_HEAD" in cell3_src
     assert "STUDIO_CAM_FOLLOW" in cell3_src
     assert "BODYKUN_JOINTS" in cell3_src
+    # MiniMax H3 24fps + 17k+5 + neutral matte-gray preset contract
+    assert "MiniMax H3 / Seedance 2.5 (3/4 Neutral Gray" in cell3_src
+    assert "_resample_anny_npz" in cell3_src
+    assert "_grid_17k5" in cell3_src
+    assert "NEUTRAL_ALL_ACTORS" in cell3_src
+    assert '"minimax_h3"' in cell3_src
+    assert "736" in cell3_src
+
+    # Verify _resample_anny_npz produces exact 24fps 17k+5 output without mutating cached 30fps shape
+    ns = {"_np": np, "Path": Path}
+    mod = ast.parse(cell3_src)
+    for node in mod.body:
+        if isinstance(node, ast.FunctionDef) and node.name in ("_grid_17k5", "_resample_anny_npz"):
+            exec(compile(ast.Module(body=[node], type_ignores=[]), "<colab>", "exec"), ns)
+    assert ns["_grid_17k5"](210) == 209
+    assert ns["_grid_17k5"](362) == 362
+
+    from blender_studio_anny import resolve_actor_color_names
+
+    with tempfile.TemporaryDirectory() as td:
+        src_npz = Path(td) / "cached_30fps.npz"
+        dst_npz = Path(td) / "render_24fps_17k5.npz"
+        np.savez(
+            src_npz,
+            actors_verts=np.zeros((2, 270, 8, 3), dtype=np.float32),
+            actors_root_traj=np.zeros((2, 270, 3), dtype=np.float32),
+            actors_valid_mask=np.ones((2, 270), dtype=bool),
+            faces=np.zeros((4, 3), dtype=np.int32),
+            n_actors=np.array([2], dtype=np.int32),
+        )
+        n_out = ns["_resample_anny_npz"](src_npz, dst_npz, src_fps=30.0, out_fps=24.0, snap_17k5=True)
+        assert n_out == 209
+        with np.load(dst_npz) as out_z:
+            assert out_z["actors_verts"].shape == (2, 209, 8, 3)
+            assert out_z["actors_root_traj"].shape == (2, 209, 3)
+            assert out_z["actors_valid_mask"].shape == (2, 209)
+            assert float(out_z["fps"][0]) == 24.0
+    assert resolve_actor_color_names("clay,clay", 2) == ["clay", "clay"]
 
     skill_path = repo_root / "skills" / "motionlock-colab-whitebox" / "SKILL.md"
     skill_md = skill_path.read_text(encoding="utf-8")
