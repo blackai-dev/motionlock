@@ -4,7 +4,7 @@
 
 # MotionLock
 
-**在 Google Colab 自製專業 3D 動作白模 —— 直接丟進 Google Flow、HappyWan、Seedance 生成動作 1:1 對齊的 AI 影片。**
+**在 Google Colab 自製專業 3D 動作白模 —— 直接丟進 MiniMax H3、Google Flow、HappyWan、Seedance 生成動作 1:1 對齊的 AI 影片。**
 
 *MIT 程式碼 · 穩定版多人 3 鍵 Colab（ANNY v4）· 實驗性零 SMPL 單人 CLI（GEM-X / SOMA-X）· 內附可直接貼上的提示詞*
 
@@ -25,7 +25,7 @@
     </td>
     <td align="center" width="54%">
       <img src="assets/ep11_dual_world.gif" width="360" alt="3D 白模丟進 AI 影片生成"><br>
-      <sub><b>2. 丟進 Google Flow / HappyWan / Seedance</b><br>完全一樣的舞步動作 → 任意換角色、服裝與場景</sub>
+      <sub><b>2. 丟進 MiniMax H3 / Google Flow / HappyWan / Seedance</b><br>完全一樣的舞步動作 → 任意換角色、服裝與場景</sub>
     </td>
   </tr>
 </table>
@@ -37,7 +37,7 @@
 ## 為什麼自己免費做白模？
 
 - **免費 Colab T4 就能跑，不用買白模包**：不必花錢買現成白模包、不用買顯卡，把自己的舞蹈／動作參考片轉成乾淨的 3D 動作參考。上游模型授權仍適用，見下方[授權邊界說明](#授權邊界說明license-boundary)。
-- **專為 AI 影片二創設計（Flow / HappyWan / Seedance）**：
+- **專為 AI 影片二創設計（MiniMax H3 / Flow / HappyWan / Seedance）**：
   - **無臉平滑蛋頭** *（ANNY v4）*：避免 AI 偷抄原片長相或髮型。
   - **中性霧面灰＋無縫灰背景**：主體邊界乾淨，AI 不會亂抄地板格線。*（ANNY v4 另可用 `MANNEQUIN_COLOR` 指定鈷藍／緋紅。）*
   - **平滑跟拍不走偏** *（ANNY v4）*：舞者橫向走位一樣全程鎖在正中間（可選 **3/4 半身** 或 **全身棚拍**）。實驗性 GEM-X 路徑使用固定的原生 3/4 相機。

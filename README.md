@@ -4,7 +4,7 @@
 
 # MotionLock
 
-**Make studio-grade 3D white-models on Google Colab — ready for Google Flow, HappyWan & Seedance.**
+**Make studio-grade 3D white-models on Google Colab — ready for MiniMax H3, Google Flow, HappyWan & Seedance.**
 
 *MIT code · Stable multi-person 3-click Colab (ANNY v4) · Experimental zero-SMPL single-person CLI (GEM-X / SOMA-X) · Ready-to-paste prompts*
 
@@ -25,7 +25,7 @@
     </td>
     <td align="center" width="54%">
       <img src="assets/ep11_dual_world.gif" width="360" alt="3D White-Model to AI Video"><br>
-      <sub><b>2. Drop into Google Flow / HappyWan / Seedance</b><br>Exact same dance & motion → any character, outfit & world</sub>
+      <sub><b>2. Drop into MiniMax H3 / Google Flow / HappyWan / Seedance</b><br>Exact same dance & motion → any character, outfit & world</sub>
     </td>
   </tr>
 </table>
@@ -37,7 +37,7 @@
 ## Why Make Your Own White-Model Here?
 
 - **Free Colab T4, no paid packs**: Stop buying white-model packs. Turn your own dance or action clips into clean 3D motion references with no local GPU. Upstream model licences still apply, see [License Boundary](#license-boundary).
-- **Built for AI Video Models (Flow / HappyWan / Seedance)**:
+- **Built for AI Video Models (MiniMax H3 / Flow / HappyWan / Seedance)**:
   - **Faceless smooth egg-head** *(ANNY v4)* → AI won't leak the original person's face or hairstyle.
   - **Neutral matte-gray body + seamless gray background** → AI locks onto body motion cleanly instead of hallucinating floor tiles. *(ANNY v4 also offers cobalt / crimson tints via `MANNEQUIN_COLOR`.)*
   - **Smooth camera follow** *(ANNY v4)* → dancer stays dead-center even when walking across frame (choose **3/4 Portrait** or **Full-Body**). The experimental GEM-X path uses a fixed native 3/4 camera.
