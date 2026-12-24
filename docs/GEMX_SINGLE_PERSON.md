@@ -1,6 +1,7 @@
 # GEM-X / SOMA-X single-person path (experimental)
 
 Code: `smpl_3d/gemx/`. Multi-person and the 3-click Colab notebook stay on ANNY v4 (GVHMR).
+The Colab notebook also has MiniMax H3 presets (neutral matte gray, 736x1280 @ 24 fps, 17k+5 frames; default preset). They render the **ANNY v4** mesh, not GEM-X. See [`GRAYBOX_EVAL_PROCEDURE.md`](GRAYBOX_EVAL_PROCEDURE.md) for how H3 inputs were evaluated.
 Licence status: **commercial use not cleared**, see [`GEMX_LICENSE_AUDIT.md`](GEMX_LICENSE_AUDIT.md).
 
 ## Pipeline (CLI only, no Colab notebook yet)
@@ -39,5 +40,6 @@ Same video engine for all four runs (MiniMax H3 FastH3 OmniRef 8-step), same see
 - Scope: one two-person clip (each dancer run separately), one seed, visual comparison by the maintainers. It is not a statistical benchmark, and the Step 3 defaults (yaw +35 deg, 50 mm) have not been run through H3 yet.
 
 ## Not verified
+- Colab H3 presets (ANNY v4, 30 fps to 24 fps + 17k+5 resample): unit-tested only. Their output has not been run through H3 by the maintainers, so it is not yet shown to match the 4-way test inputs.
 - Full-length Blender render (only 4 frames were rendered as a smoke test, about 2.7 s per frame at 24 spp).
 - Same clip through the Stage 1 and the Step 3 pipeline: mean vertex error 15.2 mm after yaw alignment; translation and scale not compared.
