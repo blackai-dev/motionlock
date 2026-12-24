@@ -32,6 +32,12 @@ Gate: body d2 mean <= 11.5 mm, p95 <= 35, p99 <= 55, max <= 110; right-ankle d2 
 Merge rule agreed with the maintainer: at least 1 passing clip. Thresholds were not relaxed.
 FP16 and FP32 agree (chiquita body mean 13.3 vs 13.4 mm, NaN 0).
 
+## Downstream check with MiniMax H3 (controlled 4-way, 2026-12-23)
+Same video engine for all four runs (MiniMax H3 FastH3 OmniRef 8-step), same seed (`202612197`), same 5 reference images, same prompt, same 736x1280 @ 24 fps / 209 f white-model input. Only the 3D source changed: ANNY v4, GEM-X Faced, GEM-X Egg-head, ComfyUI-JointedDoll. Total cost $1.28 on one RTX PRO 6000 Blackwell pod.
+- GEM-X Faced > ANNY v4 >> JointedDoll on occlusion, 90 deg turns and hand placement (checked at t = 1.5 / 2.0 / 2.5 / 3.0 / 4.0 / 5.0 / 6.0 / 7.5 s). JointedDoll's single-frame occlusion errors (arms floating at t = 2.5 s, hands dropped at t = 6.0 s) carried into the H3 result.
+- GEM-X Faced and Egg-head gave about 95% the same H3 output; Faced kept the KR/JP reference faces with no SOMA face leakage, so the egg-head step was dropped for the H3 pipeline.
+- Scope: one two-person clip (each dancer run separately), one seed, visual comparison by the maintainers. It is not a statistical benchmark, and the Step 3 defaults (yaw +35 deg, 50 mm) have not been run through H3 yet.
+
 ## Not verified
 - Full-length Blender render (only 4 frames were rendered as a smoke test, about 2.7 s per frame at 24 spp).
 - Same clip through the Stage 1 and the Step 3 pipeline: mean vertex error 15.2 mm after yaw alignment; translation and scale not compared.

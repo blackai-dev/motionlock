@@ -100,7 +100,7 @@ pip install -r requirements.txt
 python3 -m chain.cli mcp-config
 ```
 
-- **實驗性單人路徑（`smpl_3d/gemx/`，NVlabs GEM-X + SOMA-X）**：真 3D 動作，用 Blender 原生 3/4 相機渲染中性霧面灰網格，不載入任何 SMPL / SMPL-X / MANO。目前只有 CLI，沒有 Colab notebook。細節、預設值與實測數字見 [`docs/GEMX_SINGLE_PERSON.md`](docs/GEMX_SINGLE_PERSON.md)。上游權重由使用者執行期自行下載，不打包。**商用尚未釐清**，見 [`docs/GEMX_LICENSE_AUDIT.md`](docs/GEMX_LICENSE_AUDIT.md)。
+- **實驗性單人路徑（`smpl_3d/gemx/`，NVlabs GEM-X + SOMA-X）**：真 3D 動作，用 Blender 原生 3/4 相機渲染中性霧面灰網格，不載入任何 SMPL / SMPL-X / MANO。目前只有 CLI，沒有 Colab notebook。細節、預設值與實測數字見 [`docs/GEMX_SINGLE_PERSON.md`](docs/GEMX_SINGLE_PERSON.md)（含與 ANNY v4 的 MiniMax H3 受控對照：單一片段、單一 seed、目視比較）。上游權重由使用者執行期自行下載，不打包。**商用尚未釐清**，見 [`docs/GEMX_LICENSE_AUDIT.md`](docs/GEMX_LICENSE_AUDIT.md)。
   - **執行（T4 約 2.5–5 分鐘／12–15 秒片；預設 yaw +35°、50 mm、24 fps）**：`python smpl_3d/gemx/gemx_single_runner.py --video clip.mp4 --gemx-root GEM-X --detector-onnx yolox_x_coco.onnx --out geom.npz` → `python smpl_3d/gemx/gemx_to_blender_npz.py --geom geom.npz --out blender.npz` → `smpl_3d/gemx/blender_studio_gemx_single.py`（中性霧面灰、3/4 相機）。偵測器請用 Megvii `yolox_x` COCO；GEM-X 預設的 `yolox_humanart.onnx` 為非商用，不可使用。
   - **已知限制**：測 3 支片，1 支通過我們的嚴格動作檢查。靜態機位、中等動作的單人片效果最好；快速全身旋轉與移動相機目前會有姿態誤差與抖動。多人或移動相機請用 ANNY v4。數字見 [`docs/GEMX_SINGLE_PERSON.md`](docs/GEMX_SINGLE_PERSON.md)。
 - **內建 Agent Skills（`skills/`）**：[`motionlock-colab-whitebox`](skills/motionlock-colab-whitebox/SKILL.md) · [`director-prompt-core`](skills/director-prompt-core/SKILL.md)（含 [5 段式白模二創提示詞](skills/director-prompt-core/references/whitemodel-restyle-template.md)）· [`motionlock-chain`](skills/motionlock-chain/SKILL.md)（`>20s` 尾幀串接）· [`acestep-colab-bgm`](skills/acestep-colab-bgm/SKILL.md)（免費 Colab 配樂）。
