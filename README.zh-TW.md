@@ -105,7 +105,7 @@ python3 -m chain.cli mcp-config
   - **已知限制**：測 3 支片，1 支通過我們的嚴格動作檢查。靜態機位、中等動作的單人片效果最好；快速全身旋轉與移動相機目前會有姿態誤差與抖動。多人或移動相機請用 ANNY v4。數字見 [`docs/GEMX_SINGLE_PERSON.md`](docs/GEMX_SINGLE_PERSON.md)。
 - **內建 Agent Skills（`skills/`）**：[`motionlock-colab-whitebox`](skills/motionlock-colab-whitebox/SKILL.md) · [`director-prompt-core`](skills/director-prompt-core/SKILL.md)（含 [5 段式白模二創提示詞](skills/director-prompt-core/references/whitemodel-restyle-template.md)）· [`motionlock-chain`](skills/motionlock-chain/SKILL.md)（`>20s` 尾幀串接）· [`acestep-colab-bgm`](skills/acestep-colab-bgm/SKILL.md)（免費 Colab 配樂）。
 - **批次 CLI 腳本**：[`smpl_3d/scripts/run_colab_v4.sh`](smpl_3d/scripts/run_colab_v4.sh)（支援 `CAM_MODE`、`STUDIO_CAM_FOLLOW`、`MANNEQUIN_COLOR` 含逗號多色指定如 `cobalt,crimson`、`FACELESS_EGG_HEAD`、`FLOOR_MODE`、`BODYKUN_JOINTS`、`MAX_PERSONS` 預設 `1`／設 `2..4` 啟用多人共用世界座標與自動對比色 `cobalt → crimson → emerald → amber`、`MIN_TRACK_RATIO`）· 驗收工具：`python3 -m chain.cli compare` 與 `cuts`。
-- **技術細節、數學規格與實驗工具**：[`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md) · [`docs/WHITEBOX_V4_MATH.md`](docs/WHITEBOX_V4_MATH.md) · [`PROMPTS.md`](PROMPTS.md)。
+- **技術細節、數學規格與實驗工具**：[`docs/ARCHITECTURE_AND_BENCHMARKS.md`](docs/ARCHITECTURE_AND_BENCHMARKS.md) · [`docs/WHITEBOX_V4_MATH.md`](docs/WHITEBOX_V4_MATH.md) · [`docs/GRAYBOX_EVAL_PROCEDURE.md`](docs/GRAYBOX_EVAL_PROCEDURE.md)（影片引擎白模評測流程） · [`PROMPTS.md`](PROMPTS.md)。
 
 ### 執行測試
 ```bash
