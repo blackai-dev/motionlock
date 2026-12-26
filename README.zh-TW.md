@@ -1,3 +1,7 @@
+> [!IMPORTANT]
+> **全新主力繼任專案 -> [`blackai-dev/orbit-mannequin`](https://github.com/blackai-dev/orbit-mannequin)**
+> 想用免註冊 SMPL-X 的免費 Colab T4「`0° -> +145°` 自由環繞運鏡 3D 灰模」＋ ComfyUI 實測網頁拖拉版 MiniMax H3 / RelayVSR x2 工作流＋ AI Agent Skill？請直接移步 **`orbit-mannequin`**。本舊專案保留不刪，確保原本 ANNY v4 連結不失效。
+
 <div align="center">
 
 <img src="assets/icon.svg" width="76" alt="MotionLock">

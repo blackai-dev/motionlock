@@ -1,3 +1,7 @@
+> [!IMPORTANT]
+> **New Flagship Successor -> [`blackai-dev/orbit-mannequin`](https://github.com/blackai-dev/orbit-mannequin)**
+> Looking for the zero-SMPL 3D camera-free mannequin pipeline (`0° -> +145°` orbit, free Colab T4, verified drag-and-drop ComfyUI MiniMax H3 & RelayVSR x2 UI workflows, and installable AI Agent Skill)? Head to **`orbit-mannequin`**. This repo stays archived here so existing ANNY v4 links keep working.
+
 <div align="center">
 
 <img src="assets/icon.svg" width="76" alt="MotionLock">
